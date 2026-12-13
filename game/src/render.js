@@ -2,14 +2,14 @@
 // right the map that fills as you explore, the compass to the key/exit and
 // the objective. Big type throughout — every number reads at a glance.
 import { VIEW_W, VIEW_H, TILE, VIEW_X, VIEW_Y, VIEW_TILES_X, VIEW_TILES_Y, DEPTHS, PAR_TOTAL } from './config.js';
-import { exploredPct, fmtTime, playerCell } from './world.js';
+import { exploredPct, fmtTime, playerCell, ACHIEVEMENTS } from './world.js';
 import { cellKey, cellTile } from './maze.js';
 import { hash2 } from './random.js';
 
 export const PANEL_X = 888, PANEL_W = 368;
-export const BELL_BTN = { x: PANEL_X + 20, y: 648, w: PANEL_W - 40, h: 52 };
+export const BELL_BTN = { x: PANEL_X + 20, y: 644, w: PANEL_W - 40, h: 52 };
 export const START_BTN = { x: 264, y: 588, w: 360, h: 62 };
-export const AGAIN_BTN = { x: 460, y: 612, w: 360, h: 62 };
+export const AGAIN_BTN = { x: 460, y: 640, w: 360, h: 62 };
 export function buttonAt(state, x, y) {
   const hit = b => x >= b.x && x <= b.x + b.w && y >= b.y && y <= b.y + b.h;
   if (state.mode === 'title' && hit(START_BTN)) return 'start';
@@ -31,6 +31,11 @@ function text(ctx, s, x, y, size, colour, align = 'left', weight = 700, font = '
 function labelPill(ctx, s, x, y, bg, fg = '#14100a') {
   ctx.font = '800 13px Arial, Helvetica, sans-serif';
   const w = ctx.measureText(s).width + 16;
+  // a label for a sprite outside the viewport would float detached: skip it
+  if (x < VIEW_X + 6 || x > VIEW_X + 834 || y < VIEW_Y + 6 || y > VIEW_Y + 610) return;
+  // keep the whole pill inside the maze viewport — no clipped labels
+  x = Math.max(VIEW_X + w / 2 + 5, Math.min(VIEW_X + 840 - w / 2 - 5, x));
+  y = Math.max(VIEW_Y + 14, Math.min(VIEW_Y + 616 - 14, y));
   ctx.fillStyle = bg; rr(ctx, x - w / 2, y - 11, w, 22, 11); ctx.fill();
   text(ctx, s, x, y + 1, 13, fg, 'center', 800);
 }
@@ -52,6 +57,13 @@ export function draw(ctx, state) {
     ctx.strokeStyle = '#ffd98a'; ctx.lineWidth = 2; ctx.stroke();
     text(ctx, state.toast.text, VIEW_X + 420, VIEW_Y + 36, 21, '#ffe9b0', 'center', 800);
   }
+  if (state.achToast && state.mode === 'playing') {
+    ctx.font = '800 19px Arial, Helvetica, sans-serif';
+    const w = ctx.measureText(state.achToast.text).width + 44;
+    ctx.fillStyle = 'rgba(46,32,4,0.92)'; rr(ctx, VIEW_X + 420 - w / 2, VIEW_Y + 556, w, 40, 12); ctx.fill();
+    ctx.strokeStyle = '#ffd23e'; ctx.lineWidth = 2.5; ctx.stroke();
+    text(ctx, state.achToast.text, VIEW_X + 420, VIEW_Y + 577, 19, '#ffd23e', 'center', 800);
+  }
   if (state.mode === 'title') drawTitle(ctx, state, theme);
   if (state.mode === 'depthclear') drawDepthClear(ctx, state, theme);
   if (state.mode === 'victory' || state.mode === 'gameover') drawEnd(ctx, state, theme);
@@ -66,7 +78,7 @@ function drawTopHud(ctx, state, theme) {
   ctx.fillStyle = theme.panel; rr(ctx, 16, 14, VIEW_W - 32, 76, 14); ctx.fill();
   ctx.strokeStyle = 'rgba(255,217,138,0.35)'; ctx.lineWidth = 2; ctx.stroke();
   text(ctx, 'LANTERNDEEP', 36, 38, 27, '#ffd98a', 'left', 800, 'Georgia, serif');
-  text(ctx, `DEPTH ${state.depth + 1} / 5 — ${DEPTHS[state.depth].name.toUpperCase()}`, 36, 68, 16, theme.accent, 'left', 700);
+  text(ctx, `DEPTH ${state.depth + 1} / 8 — ${DEPTHS[state.depth].name.toUpperCase()}`, 36, 68, 16, theme.accent, 'left', 700);
   const stat = (x, label, value, colour = '#ffffff') => {
     text(ctx, label, x, 34, 13, '#b9ac8d', 'left', 800);
     text(ctx, value, x, 64, 30, colour, 'left', 800);
@@ -215,12 +227,15 @@ function drawMaze(ctx, state, theme) {
     for (const t of state.path) { ctx.beginPath(); ctx.arc(sx(t.x + 0.5), sy(t.y + 0.5), 4, 0, Math.PI * 2); ctx.fill(); }
   }
 
+  for (const c of state.cracks) drawCrack(ctx, state, c, sx, sy);
   drawExit(ctx, state, theme, sx, sy);
   drawGate(ctx, state, sx, sy);
+  for (const v of state.vines) drawVine(ctx, state, v, sx, sy);
   for (const w of state.portals) drawPortal(ctx, state, w, sx, sy);
   for (const pk of state.pickups) if (!pk.taken) drawPickup(ctx, state, pk, sx, sy);
   for (const w of state.wardens) drawWarden(ctx, state, w, sx(w.x), sy(w.y));
   drawPlayer(ctx, state, sx(p.x), sy(p.y));
+  drawMoth(ctx, state, sx, sy);
 
   for (const pt of state.particles) {
     ctx.globalAlpha = Math.max(0, Math.min(1, pt.life * 1.6));
@@ -256,7 +271,8 @@ function drawWallDecor(ctx, state, theme, x, y, w, h, tx, ty) {
   const cx = x + 10 + hash2(tx, ty, 9) * Math.max(8, w - 20);
   const cy = y + 9 + hash2(ty, tx, 4) * Math.max(6, h - 18);
   ctx.save();
-  if (state.depth === 0) { // moss tufts
+  const biome = DEPTHS[state.depth].biome;
+  if (biome === 'moss') { // moss tufts
     ctx.fillStyle = '#7fc46a';
     for (const [dx, dy, r] of [[0, 0, 7], [-8, 3, 5], [8, 3, 5.5], [2, -5, 4.5]]) {
       ctx.beginPath(); ctx.arc(cx + dx, cy + dy, r, 0, Math.PI * 2); ctx.fill();
@@ -266,14 +282,28 @@ function drawWallDecor(ctx, state, theme, x, y, w, h, tx, ty) {
       ctx.beginPath(); ctx.moveTo(cx + i * 4, cy - 4);
       ctx.quadraticCurveTo(cx + i * 5, cy - 11, cx + i * 6.5, cy - 14); ctx.stroke();
     }
-  } else if (state.depth === 1) { // water sheen pooling on the stone
+  } else if (biome === 'flood') { // water sheen pooling on the stone
     ctx.fillStyle = 'rgba(127,212,232,0.5)';
     ctx.beginPath(); ctx.ellipse(cx, cy, 15, 6, 0, 0, Math.PI * 2); ctx.fill();
     ctx.strokeStyle = 'rgba(220,248,255,0.85)'; ctx.lineWidth = 2.2; ctx.lineCap = 'round';
     ctx.beginPath(); ctx.moveTo(cx - 10, cy - 1);
     ctx.quadraticCurveTo(cx - 3, cy - 5, cx + 4, cy - 1);
     ctx.quadraticCurveTo(cx + 9, cy + 2, cx + 13, cy - 1); ctx.stroke();
-  } else if (state.depth === 2) { // ember cracks
+  } else if (biome === 'vine') { // hanging vines + gallery flowers
+    ctx.strokeStyle = '#4d8f3a'; ctx.lineWidth = 3.4; ctx.lineCap = 'round';
+    for (const dx of [-12, -3, 6, 14]) {
+      ctx.beginPath(); ctx.moveTo(cx + dx, cy - 12);
+      ctx.quadraticCurveTo(cx + dx + 5, cy, cx + dx - 2, cy + 12); ctx.stroke();
+    }
+    ctx.fillStyle = '#8fd46a';
+    for (const [dx, dy] of [[-10, -4], [2, 4], [12, -6], [-4, 10]]) {
+      ctx.beginPath(); ctx.ellipse(cx + dx, cy + dy, 6, 3.6, 0.6, 0, Math.PI * 2); ctx.fill();
+    }
+    ctx.fillStyle = '#ff9ecb';
+    ctx.beginPath(); ctx.arc(cx + 7, cy + 6, 4, 0, Math.PI * 2); ctx.fill();
+    ctx.fillStyle = '#ffd23e';
+    ctx.beginPath(); ctx.arc(cx + 7, cy + 6, 1.7, 0, Math.PI * 2); ctx.fill();
+  } else if (biome === 'ember') { // ember cracks
     ctx.strokeStyle = '#ff8a3c'; ctx.lineWidth = 2.6; ctx.lineCap = 'round';
     ctx.shadowColor = '#ff6a1e'; ctx.shadowBlur = 7;
     ctx.beginPath(); ctx.moveTo(cx - 14, cy + 4);
@@ -281,7 +311,7 @@ function drawWallDecor(ctx, state, theme, x, y, w, h, tx, ty) {
     ctx.lineTo(cx + 15, cy + 1); ctx.stroke();
     ctx.fillStyle = '#ffd23e';
     ctx.beginPath(); ctx.arc(cx + 1, cy + 3, 2.6, 0, Math.PI * 2); ctx.fill();
-  } else if (state.depth === 3) { // frost crystals
+  } else if (biome === 'frost') { // frost crystals
     ctx.fillStyle = 'rgba(230,250,255,0.92)';
     for (const [dx, hh, lean] of [[-7, 13, -3], [0, 19, 0], [7, 12, 3.5]]) {
       ctx.beginPath();
@@ -290,6 +320,27 @@ function drawWallDecor(ctx, state, theme, x, y, w, h, tx, ty) {
     }
     ctx.fillStyle = '#bdeef2';
     ctx.beginPath(); ctx.arc(cx, cy + 6, 3, 0, Math.PI * 2); ctx.fill();
+  } else if (biome === 'moth') { // star inlay + crescent on the observatory stone
+    ctx.fillStyle = '#ffe9a8';
+    for (const [dx, dy, r] of [[-13, -6, 2.6], [2, -11, 3.4], [14, 2, 2.4], [-6, 8, 2.2], [10, 11, 2.8]]) {
+      ctx.beginPath();
+      ctx.moveTo(cx + dx, cy + dy - r * 2); ctx.lineTo(cx + dx + r * 0.55, cy + dy - r * 0.55);
+      ctx.lineTo(cx + dx + r * 2, cy + dy); ctx.lineTo(cx + dx + r * 0.55, cy + dy + r * 0.55);
+      ctx.lineTo(cx + dx, cy + dy + r * 2); ctx.lineTo(cx + dx - r * 0.55, cy + dy + r * 0.55);
+      ctx.lineTo(cx + dx - r * 2, cy + dy); ctx.lineTo(cx + dx - r * 0.55, cy + dy - r * 0.55);
+      ctx.closePath(); ctx.fill();
+    }
+    ctx.beginPath(); ctx.arc(cx + 1, cy + 1, 8, 0, Math.PI * 2); ctx.fill();
+    ctx.fillStyle = theme.wallTop;
+    ctx.beginPath(); ctx.arc(cx + 5, cy - 2, 7, 0, Math.PI * 2); ctx.fill();
+  } else if (biome === 'crystal') { // teal crystal shards
+    for (const [dx, hh, lean, col] of [[-9, 15, -4, '#8ff2e0'], [0, 22, 0, '#c8fff4'], [9, 13, 4, '#5fd8c8']]) {
+      ctx.fillStyle = col;
+      ctx.beginPath();
+      ctx.moveTo(cx + dx - 4.5, cy + 8); ctx.lineTo(cx + dx + lean, cy + 8 - hh);
+      ctx.lineTo(cx + dx + 4.5, cy + 8); ctx.closePath(); ctx.fill();
+      ctx.strokeStyle = 'rgba(10,60,60,0.5)'; ctx.lineWidth = 1.6; ctx.stroke();
+    }
   } else { // violet mushrooms glowing in the gloaming
     for (const [dx, sc] of [[-8, 0.75], [3, 1], [12, 0.6]]) {
       ctx.fillStyle = '#e8dcf5'; ctx.fillRect(cx + dx - 2.2 * sc, cy - 2 * sc, 4.4 * sc, 8 * sc);
@@ -318,6 +369,131 @@ function drawMotes(ctx, state, theme) {
     ctx.beginPath(); ctx.arc(x, y, 1.9 + h3 * 2.2, 0, Math.PI * 2); ctx.fill();
   }
   ctx.globalAlpha = 1;
+}
+
+// A cracked floor: dark fissures across the flagstone. Cross it and it
+// crumbles into a pit behind you — the way back is gone, find another.
+function drawCrack(ctx, state, c, sx, sy) {
+  const x = sx(c.cx * 2 + 1.5), y = sy(c.cy * 2 + 1.5);
+  if (x < VIEW_X - 80 || x > VIEW_X + 920 || y < VIEW_Y - 80 || y > VIEW_Y + 700) return;
+  if (c.state === 'collapsed') {
+    ctx.fillStyle = '#14100c';
+    ctx.beginPath(); ctx.ellipse(x, y, 27, 24, 0.3, 0, Math.PI * 2); ctx.fill();
+    ctx.strokeStyle = '#5c4a30'; ctx.lineWidth = 4;
+    ctx.beginPath(); ctx.ellipse(x, y, 27, 24, 0.3, 0, Math.PI * 2); ctx.stroke();
+    ctx.fillStyle = 'rgba(0,0,0,0.8)';
+    ctx.beginPath(); ctx.ellipse(x, y + 3, 18, 15, 0.3, 0, Math.PI * 2); ctx.fill();
+    labelPill(ctx, 'CRUMBLED!', x, y - 40, '#ffb35c');
+    return;
+  }
+  ctx.strokeStyle = 'rgba(40,26,12,0.9)'; ctx.lineWidth = 3.4; ctx.lineCap = 'round';
+  const fissures = [
+    [[-24, -14], [-10, -4], [2, -12], [14, -2], [25, -10]],
+    [[-18, 16], [-6, 6], [4, 14], [16, 5], [24, 13]],
+    [[-4, -22], [1, -8], [-3, 4], [3, 20]],
+  ];
+  for (const line of fissures) {
+    ctx.beginPath(); ctx.moveTo(x + line[0][0], y + line[0][1]);
+    for (const [dx, dy] of line.slice(1)) ctx.lineTo(x + dx, y + dy);
+    ctx.stroke();
+  }
+  ctx.fillStyle = 'rgba(90,64,34,0.55)';
+  for (const [dx, dy, r] of [[-14, 2, 4], [10, -16, 3.4], [18, 16, 4.4], [-20, -18, 3]]) {
+    ctx.beginPath(); ctx.arc(x + dx, y + dy, r, 0, Math.PI * 2); ctx.fill();
+  }
+  labelPill(ctx, 'CRACKED FLOOR', x, y - 42, '#e8d8b0');
+}
+
+// A vine gate chokes a shortcut corridor. The shears cut it open (+100);
+// without them you walk the long way round.
+function drawVine(ctx, state, v, sx, sy) {
+  const x = sx(v.x + 0.5), y = sy(v.y + 0.5);
+  if (x < VIEW_X - 80 || x > VIEW_X + 920 || y < VIEW_Y - 80 || y > VIEW_Y + 700) return;
+  if (v.cut) {
+    ctx.strokeStyle = 'rgba(70,110,50,0.8)'; ctx.lineWidth = 4; ctx.lineCap = 'round';
+    for (const [dx, dy] of [[-18, 14], [0, 20], [18, 12]]) {
+      ctx.beginPath(); ctx.moveTo(x + dx, y + dy);
+      ctx.quadraticCurveTo(x + dx + 6, y + dy - 8, x + dx + 12, y + dy - 4); ctx.stroke();
+    }
+    labelPill(ctx, 'VINES CUT ✂', x, y - 38, '#b8e986');
+    return;
+  }
+  ctx.fillStyle = 'rgba(24,44,18,0.88)';
+  ctx.beginPath(); ctx.ellipse(x, y, 29, 29, 0, 0, Math.PI * 2); ctx.fill();
+  ctx.lineCap = 'round';
+  for (let i = 0; i < 7; i++) {
+    const sway = Math.sin(state.time * 1.6 + i * 1.9) * 3;
+    ctx.strokeStyle = i % 2 ? '#4d8f3a' : '#67b34d'; ctx.lineWidth = 5.5;
+    ctx.beginPath();
+    ctx.moveTo(x - 24 + i * 8, y + 27);
+    ctx.quadraticCurveTo(x - 30 + i * 9 + sway, y, x - 22 + i * 7.5, y - 27);
+    ctx.stroke();
+  }
+  ctx.fillStyle = '#8fd46a'; // leaves
+  for (let i = 0; i < 9; i++) {
+    const lx = x - 22 + hash2(v.x * 9 + i, v.y, 3) * 44;
+    const ly = y - 22 + hash2(v.x, v.y * 9 + i, 5) * 44;
+    ctx.beginPath(); ctx.ellipse(lx, ly, 7, 4, hash2(i, v.x, 7) * 3, 0, Math.PI * 2); ctx.fill();
+  }
+  ctx.fillStyle = '#ff9ecb'; // gallery flowers in the tangle
+  for (let i = 0; i < 4; i++) {
+    const fx = x - 16 + hash2(v.x + i * 3, v.y, 11) * 32;
+    const fy = y - 16 + hash2(v.x, v.y + i * 3, 13) * 32;
+    ctx.beginPath(); ctx.arc(fx, fy, 4.2, 0, Math.PI * 2); ctx.fill();
+    ctx.fillStyle = '#ffd23e';
+    ctx.beginPath(); ctx.arc(fx, fy, 1.8, 0, Math.PI * 2); ctx.fill();
+    ctx.fillStyle = '#ff9ecb';
+  }
+  labelPill(ctx, state.shears ? 'VINE GATE — CUT IT ✂' : 'VINE GATE ✂', x, y - 44, '#b8e986');
+}
+
+// Your lantern moth: it flies ahead along the route to the key or exit,
+// mapping every cell it passes, then circles back to your light.
+function drawMoth(ctx, state, sx, sy) {
+  const moth = state.moth;
+  if (!moth) return;
+  const x = sx(moth.x), y = sy(moth.y) + Math.sin(state.time * 5) * 4;
+  if (x < VIEW_X - 70 || x > VIEW_X + 910 || y < VIEW_Y - 70 || y > VIEW_Y + 690) return;
+  for (let i = 0; i < moth.trail.length; i += 3) { // sparkle trail
+    const t = moth.trail[i];
+    ctx.globalAlpha = 0.12 + 0.5 * i / Math.max(1, moth.trail.length);
+    ctx.fillStyle = '#ffe9a8';
+    ctx.beginPath(); ctx.arc(sx(t.x), sy(t.y), 2.6, 0, Math.PI * 2); ctx.fill();
+  }
+  ctx.globalAlpha = 1;
+  const glow = ctx.createRadialGradient(x, y, 2, x, y, 52);
+  glow.addColorStop(0, 'rgba(255,233,168,0.65)'); glow.addColorStop(1, 'rgba(255,233,168,0)');
+  ctx.fillStyle = glow; ctx.fillRect(x - 52, y - 52, 104, 104);
+  const flap = Math.sin(moth.flap) * 0.75;
+  for (const side of [-1, 1]) { // big pale wings, gold-rimmed
+    ctx.save(); ctx.translate(x, y); ctx.scale(side, 1); ctx.rotate(-0.5 - flap * 0.55);
+    ctx.fillStyle = '#f7ead0';
+    ctx.beginPath(); ctx.ellipse(17, -6, 19, 10.5, -0.45, 0, Math.PI * 2); ctx.fill();
+    ctx.strokeStyle = '#d9a441'; ctx.lineWidth = 2.6; ctx.stroke();
+    ctx.fillStyle = '#e8b8d8';
+    ctx.beginPath(); ctx.ellipse(20, -8, 7.5, 4.6, -0.45, 0, Math.PI * 2); ctx.fill();
+    ctx.fillStyle = '#7a5a1e'; // eyespot
+    ctx.beginPath(); ctx.arc(24, -9, 3.2, 0, Math.PI * 2); ctx.fill();
+    ctx.restore();
+    ctx.save(); ctx.translate(x, y); ctx.scale(side, 1); ctx.rotate(0.35 + flap * 0.4);
+    ctx.fillStyle = '#efe0c2';
+    ctx.beginPath(); ctx.ellipse(13, 7, 13, 7.5, 0.5, 0, Math.PI * 2); ctx.fill();
+    ctx.strokeStyle = '#d9a441'; ctx.lineWidth = 2.2; ctx.stroke();
+    ctx.restore();
+  }
+  ctx.fillStyle = '#8a6a34'; // fuzzy body
+  ctx.beginPath(); ctx.ellipse(x, y, 6.5, 12, 0, 0, Math.PI * 2); ctx.fill();
+  ctx.fillStyle = '#a8843e';
+  ctx.beginPath(); ctx.arc(x, y - 11, 5.5, 0, Math.PI * 2); ctx.fill();
+  ctx.strokeStyle = '#8a6a34'; ctx.lineWidth = 2.2; ctx.lineCap = 'round'; // antennae
+  for (const side of [-1, 1]) {
+    ctx.beginPath(); ctx.moveTo(x + side * 3, y - 15);
+    ctx.quadraticCurveTo(x + side * 11, y - 24, x + side * 15, y - 20); ctx.stroke();
+  }
+  ctx.fillStyle = '#2a1e08';
+  ctx.beginPath(); ctx.arc(x - 2.6, y - 12, 1.9, 0, Math.PI * 2);
+  ctx.arc(x + 2.6, y - 12, 1.9, 0, Math.PI * 2); ctx.fill();
+  labelPill(ctx, 'LANTERN MOTH ✦ scouts', x, y - 40, '#ffe9a8');
 }
 
 // A moonwell: a swirling ring of moonlight set in the corridor floor.
@@ -473,6 +649,19 @@ function drawPickup(ctx, state, pk, sx, sy) {
   } else if (pk.kind === 'heart') {
     drawHeart(ctx, x, y, 19, '#ff5e6c');
     labelPill(ctx, 'HEART', x, y - 36, '#ffb3ba');
+  } else if (pk.kind === 'shears') {
+    const glow = ctx.createRadialGradient(x, y, 2, x, y, 52);
+    glow.addColorStop(0, 'rgba(184,233,134,0.6)'); glow.addColorStop(1, 'rgba(184,233,134,0)');
+    ctx.fillStyle = glow; ctx.fillRect(x - 52, y - 52, 104, 104);
+    ctx.strokeStyle = '#e8f2f8'; ctx.lineWidth = 5; ctx.lineCap = 'round'; // blades
+    ctx.beginPath(); ctx.moveTo(x - 4, y + 2); ctx.lineTo(x + 17, y - 19);
+    ctx.moveTo(x + 4, y + 2); ctx.lineTo(x - 17, y - 19); ctx.stroke();
+    ctx.strokeStyle = '#c9452e'; ctx.lineWidth = 4.6; // handles
+    ctx.beginPath(); ctx.arc(x - 11, y + 13, 7.5, 0, Math.PI * 2); ctx.stroke();
+    ctx.beginPath(); ctx.arc(x + 11, y + 13, 7.5, 0, Math.PI * 2); ctx.stroke();
+    ctx.fillStyle = '#ffd23e';
+    ctx.beginPath(); ctx.arc(x, y + 1, 4, 0, Math.PI * 2); ctx.fill();
+    labelPill(ctx, 'SHEARS ✂ cut vines', x, y - 40, '#b8e986');
   } else if (pk.kind === 'trap') {
     ctx.fillStyle = '#39404d'; rr(ctx, x - 26, y + 9, 52, 14, 4); ctx.fill();
     ctx.fillStyle = '#e2ebf5';
@@ -516,6 +705,33 @@ function drawPlayer(ctx, state, x, y) {
   ctx.beginPath(); ctx.arc(x + p.dirX * 6, y - 16 - bob, 4.6, 0.2 * Math.PI, 0.8 * Math.PI); ctx.stroke();
   ctx.fillStyle = '#ff8a5c'; // scarf
   rr(ctx, x - 13, y - 9 - bob, 26, 8, 4); ctx.fill();
+  ctx.fillStyle = '#e06a3a'; // scarf tail streaming behind
+  ctx.beginPath(); ctx.moveTo(x - 12, y - 6 - bob);
+  ctx.quadraticCurveTo(x - 26 - p.dirX * 6, y + 2 - bob, x - 22 - p.dirX * 6, y + 14 - bob);
+  ctx.quadraticCurveTo(x - 13, y + 6 - bob, x - 10, y + 1 - bob); ctx.closePath(); ctx.fill();
+  ctx.fillStyle = '#8a5426'; // belt + brass buckle
+  ctx.fillRect(x - 19, y + 12 - bob, 38, 6);
+  ctx.fillStyle = '#ffd23e'; rr(ctx, x - 5, y + 11.5 - bob, 10, 7, 2); ctx.fill();
+  ctx.fillStyle = '#a06832'; // backpack with a bedroll, peeking at the side
+  rr(ctx, x - 30, y - 8 - bob, 13, 26, 5); ctx.fill();
+  ctx.strokeStyle = 'rgba(50,28,8,0.7)'; ctx.lineWidth = 2; ctx.stroke();
+  ctx.fillStyle = '#c9452e'; rr(ctx, x - 31, y - 15 - bob, 15, 8, 4); ctx.fill();
+  const step = p.moving ? Math.sin(p.walkPhase * 2) * 7 : 0; // boots
+  ctx.fillStyle = '#4a3220';
+  rr(ctx, x - 15 + step, y + 29, 13, 7, 3); ctx.fill();
+  rr(ctx, x + 3 - step, y + 29, 13, 7, 3); ctx.fill();
+  ctx.fillStyle = 'rgba(255,140,120,0.75)'; // rosy cheeks
+  ctx.beginPath(); ctx.arc(x + p.dirX * 6 - 8.5, y - 18 - bob, 3.4, 0, Math.PI * 2);
+  ctx.arc(x + p.dirX * 6 + 8.5, y - 18 - bob, 3.4, 0, Math.PI * 2); ctx.fill();
+  ctx.fillStyle = '#6b4226'; // fringe of hair under the hood
+  ctx.beginPath(); ctx.arc(x + p.dirX * 3.5, y - 30 - bob, 11.5, Math.PI * 1.05, Math.PI * 1.95);
+  ctx.quadraticCurveTo(x + p.dirX * 3.5, y - 24 - bob, x - 11 + p.dirX * 3.5, y - 27 - bob);
+  ctx.closePath(); ctx.fill();
+  ctx.strokeStyle = '#ffd23e'; ctx.lineWidth = 3.4; ctx.lineCap = 'round'; // hood feather
+  ctx.beginPath(); ctx.moveTo(x + 10, y - 40 - bob);
+  ctx.quadraticCurveTo(x + 22, y - 52 - bob, x + 27, y - 46 - bob); ctx.stroke();
+  ctx.fillStyle = '#ff9ecb';
+  ctx.beginPath(); ctx.ellipse(x + 24, y - 48 - bob, 7, 3.6, 0.7, 0, Math.PI * 2); ctx.fill();
   // lantern held out toward the way you face
   const side = Math.abs(p.dirY) > 0.7 ? 24 : 0;
   const lx = x + p.dirX * 35 + side, ly = y + 5 + p.dirY * 14 - bob;
@@ -645,30 +861,43 @@ function drawPanel(ctx, state, theme) {
   text(ctx, `${state.hasKey ? 'to the exit' : 'gate + exit need it'} · par ${fmtTime(DEPTHS[state.depth].par)} · ${fmtTime(state.depthTime)}`,
        PANEL_X + 96, VIEW_Y + 97, 15, '#cbbf9e', 'left', 600);
 
-  text(ctx, 'MAP — FILLS AS YOU GO', cx, VIEW_Y + 138, 18, theme.accent, 'center', 800);
+  text(ctx, 'MAP — FILLS AS YOU GO', cx, VIEW_Y + 134, 18, theme.accent, 'center', 800);
   drawMinimap(ctx, state, theme);
   const pct = exploredPct(state);
-  text(ctx, `Explored ${pct}%`, PANEL_X + 24, 506, 19, '#ffffff', 'left', 800);
-  text(ctx, `${state.explored.size} / ${state.maze.cols * state.maze.rows} cells`, PANEL_X + PANEL_W - 24, 506, 16, '#cbbf9e', 'right', 600);
-  ctx.fillStyle = '#141a24'; rr(ctx, PANEL_X + 24, 520, PANEL_W - 48, 12, 6); ctx.fill();
-  ctx.fillStyle = theme.accent; rr(ctx, PANEL_X + 24, 520, (PANEL_W - 48) * pct / 100, 12, 6); ctx.fill();
+  text(ctx, `Explored ${pct}%`, PANEL_X + 24, 462, 19, '#ffffff', 'left', 800);
+  text(ctx, `${state.explored.size} / ${state.maze.cols * state.maze.rows} cells`, PANEL_X + PANEL_W - 24, 462, 16, '#cbbf9e', 'right', 600);
+  ctx.fillStyle = '#141a24'; rr(ctx, PANEL_X + 24, 476, PANEL_W - 48, 12, 6); ctx.fill();
+  ctx.fillStyle = theme.accent; rr(ctx, PANEL_X + 24, 476, (PANEL_W - 48) * pct / 100, 12, 6); ctx.fill();
 
   // legend
   const legend = [
     ['★', '#ffd23e', 'EXIT'], ['⚿', '#ffd23e', 'key'], ['▦', '#ffb35c', 'gate'],
     ['●', '#ff6b5e', 'warden'], ['▲', '#ffb35c', 'hound'], ['●', '#7fe8d8', 'you'],
     ['◎', '#7fe8ff', 'moonwell'], ['▣', '#ffd23e', 'chest +300'], ['◆', '#7fe8ff', 'gem +150'],
+    ['✦', '#ffe9a8', 'moth scout'], ['✂', '#b8e986', 'vine gate'], ['✕', '#ffb35c', 'cracked'],
   ];
   legend.forEach(([glyph, colour, name], i) => {
-    const x = PANEL_X + 30 + (i % 3) * 118, y = 552 + Math.floor(i / 3) * 27;
+    const x = PANEL_X + 30 + (i % 3) * 118, y = 506 + Math.floor(i / 3) * 26;
     text(ctx, glyph, x, y, 19, colour, 'left', 800);
     text(ctx, name, x + 24, y, 15.5, '#e8dfc8', 'left', 600);
   });
+  // expedition journal strip: a stamp per depth cleared, achievements, seed
+  const cleared = state.journal.filter(j => j.rank).length;
+  text(ctx, 'JOURNAL', PANEL_X + 24, 612, 13, '#b9ac8d', 'left', 800);
+  for (let i = 0; i < 8; i++) {
+    const jx = PANEL_X + 92 + i * 17;
+    ctx.fillStyle = i < cleared ? '#ffd23e' : 'rgba(255,255,255,0.14)';
+    ctx.beginPath(); ctx.arc(jx, 612, 7, 0, Math.PI * 2); ctx.fill();
+    if (i < cleared) text(ctx, state.journal.filter(j => j.rank)[i].rank, jx, 613, 10, '#4a3208', 'center', 800);
+  }
+  text(ctx, `★${state.achievements.length}/${ACHIEVEMENTS.length} · #${state.seed}` +
+            (state.shears ? ' · ✂' : ''),
+       PANEL_X + PANEL_W - 24, 612, 15, '#ffe9a8', 'right', 700);
   // stamina + bell button
-  text(ctx, 'SPRINT', PANEL_X + 24, 632, 13, '#b9ac8d', 'left', 800);
-  ctx.fillStyle = '#141a24'; rr(ctx, PANEL_X + 92, 626, 150, 11, 5); ctx.fill();
-  ctx.fillStyle = '#7fe8d8'; rr(ctx, PANEL_X + 92, 626, 150 * state.stamina, 11, 5); ctx.fill();
-  text(ctx, `gems ◆ ${state.gems}`, PANEL_X + PANEL_W - 24, 632, 16, '#7fe8ff', 'right', 700);
+  text(ctx, 'SPRINT', PANEL_X + 24, 630, 13, '#b9ac8d', 'left', 800);
+  ctx.fillStyle = '#141a24'; rr(ctx, PANEL_X + 92, 624, 150, 11, 5); ctx.fill();
+  ctx.fillStyle = '#7fe8d8'; rr(ctx, PANEL_X + 92, 624, 150 * state.stamina, 11, 5); ctx.fill();
+  text(ctx, `gems ◆ ${state.gems}`, PANEL_X + PANEL_W - 24, 630, 16, '#7fe8ff', 'right', 700);
   const canRing = state.mode === 'playing' && state.bells > 0;
   ctx.fillStyle = canRing ? '#5d4680' : '#332b40'; rr(ctx, BELL_BTN.x, BELL_BTN.y, BELL_BTN.w, BELL_BTN.h, 12); ctx.fill();
   ctx.strokeStyle = canRing ? '#e3b8ff' : '#554a66'; ctx.lineWidth = 2; ctx.stroke();
@@ -679,7 +908,7 @@ function drawPanel(ctx, state, theme) {
 
 function drawMinimap(ctx, state, theme) {
   const m = state.maze;
-  const areaX = PANEL_X + 24, areaY = VIEW_Y + 156, areaW = PANEL_W - 48, areaH = 224;
+  const areaX = PANEL_X + 24, areaY = VIEW_Y + 150, areaW = PANEL_W - 48, areaH = 188;
   const cell = Math.min(areaW / m.cols, areaH / m.rows);
   const ox = areaX + (areaW - cell * m.cols) / 2, oy = areaY + (areaH - cell * m.rows) / 2;
   ctx.fillStyle = '#0b0f18'; rr(ctx, areaX - 6, areaY - 6, areaW + 12, areaH + 12, 10); ctx.fill();
@@ -714,10 +943,37 @@ function drawMinimap(ctx, state, theme) {
       ctx.fillStyle = '#ffd23e'; ctx.fillRect(x - cell * 0.34, y - cell * 0.26, cell * 0.68, cell * 0.52);
       ctx.fillStyle = '#7a4a08'; ctx.fillRect(x - 1.6, y - cell * 0.26, 3.2, cell * 0.52);
     });
+    else if (pk.kind === 'shears') mark(pk.cx, pk.cy, (x, y) => {
+      ctx.fillStyle = '#b8e986'; ctx.font = `800 ${Math.max(12, cell * 0.8)}px Arial`;
+      ctx.textAlign = 'center'; ctx.textBaseline = 'middle';
+      ctx.fillText('✂', x, y + 1);
+    });
     else if (pk.kind === 'gem') mark(pk.cx, pk.cy, (x, y) => {
       ctx.fillStyle = '#7fe8ff'; ctx.beginPath();
       ctx.moveTo(x, y - cell * 0.34); ctx.lineTo(x + cell * 0.26, y); ctx.lineTo(x, y + cell * 0.34);
       ctx.lineTo(x - cell * 0.26, y); ctx.closePath(); ctx.fill();
+    });
+  }
+  for (const c of state.cracks) { // cracked / crumbled floors, once mapped
+    if (!state.explored.has(cellKey(c.cx, c.cy))) continue;
+    mark(c.cx, c.cy, (x, y) => {
+      ctx.strokeStyle = c.state === 'collapsed' ? '#14100c' : '#ffb35c';
+      ctx.lineWidth = 2.6; ctx.lineCap = 'round';
+      const r = Math.max(4, cell * 0.3);
+      ctx.beginPath();
+      ctx.moveTo(x - r, y - r); ctx.lineTo(x + r, y + r);
+      ctx.moveTo(x + r, y - r); ctx.lineTo(x - r, y + r); ctx.stroke();
+    });
+  }
+  for (const v of state.vines) { // vine gates, once a side is mapped
+    const vc = { x: Math.floor(v.x / 2), y: Math.floor(v.y / 2) };
+    if (!state.explored.has(cellKey(vc.x, vc.y))) continue;
+    mark(vc.x, vc.y, (x, y) => {
+      ctx.fillStyle = v.cut ? 'rgba(143,212,106,0.5)' : '#67b34d';
+      ctx.beginPath(); ctx.arc(x, y, Math.max(4, cell * 0.3), 0, Math.PI * 2); ctx.fill();
+      ctx.fillStyle = '#eaffea'; ctx.font = `800 ${Math.max(10, cell * 0.5)}px Arial`;
+      ctx.textAlign = 'center'; ctx.textBaseline = 'middle';
+      ctx.fillText('✂', x, y + 1);
     });
   }
   for (const well of state.portals) { // moonwells, once mapped
@@ -749,6 +1005,15 @@ function drawMinimap(ctx, state, theme) {
     ctx.fillStyle = '#ffd23e'; ctx.font = `800 ${Math.max(17, cell * 1.05)}px Arial`;
     ctx.textAlign = 'center'; ctx.textBaseline = 'middle'; ctx.fillText('★', x, y + 1);
   });
+  if (state.moth) { // the moth, scouting on the map too
+    const mc = { x: Math.floor((state.moth.x - 0.5) / 2), y: Math.floor((state.moth.y - 0.5) / 2) };
+    if (mc.x >= 0 && mc.y >= 0 && mc.x < m.cols && mc.y < m.rows)
+      mark(mc.x, mc.y, (x, y) => {
+        ctx.fillStyle = '#ffe9a8'; ctx.font = `800 ${Math.max(13, cell * 0.85)}px Arial`;
+        ctx.textAlign = 'center'; ctx.textBaseline = 'middle';
+        ctx.fillText('✦', x, y + 1);
+      });
+  }
   const pc = playerCell(state);
   mark(pc.x, pc.y, (x, y) => {
     ctx.fillStyle = '#7fe8d8'; ctx.beginPath(); ctx.arc(x, y, Math.max(4.5, cell * 0.32), 0, Math.PI * 2); ctx.fill();
@@ -760,17 +1025,17 @@ function drawTitle(ctx, state, theme) {
   ctx.fillStyle = 'rgba(6,8,14,0.66)'; ctx.fillRect(VIEW_X, VIEW_Y, 840, 616);
   const cx = VIEW_X + 420;
   text(ctx, 'LANTERNDEEP', cx, VIEW_Y + 92, 76, '#ffd98a', 'center', 800, 'Georgia, serif');
-  text(ctx, 'Five mazes down. One lantern. The wardens are listening.', cx, VIEW_Y + 146, 23, '#ffffff', 'center', 600);
+  text(ctx, 'Eight mazes down. One lantern, one moth. The wardens are listening.', cx, VIEW_Y + 146, 23, '#ffffff', 'center', 600);
   ctx.fillStyle = 'rgba(10,12,20,0.88)'; rr(ctx, cx - 330, VIEW_Y + 178, 660, 268, 16); ctx.fill();
   ctx.strokeStyle = theme.accent; ctx.lineWidth = 2; ctx.stroke();
   const lines = [
     ['Find the BRASS KEY, open the GATE, reach the golden EXIT ★', '#ffe9b0'],
-    ['MOONWELL portals (depth 2+) fling you across the maze', '#7fe8ff'],
-    ['Crack CHESTS for +300, oil or a bell · gems +150', '#ffd23e'],
+    ['Your LANTERN MOTH scouts ahead and maps the route', '#ffe9a8'],
+    ['MOONWELLS fling you across · CHESTS pay +300, oil or a bell', '#7fe8ff'],
+    ['CRACKED floors crumble behind you · SHEARS cut VINE gates', '#b8e986'],
     ['From depth 3 a HOUND hunts faster — the bell stuns it too', '#ffb35c'],
-    ['Your MAP fills as you walk · lantern oil is your clock', '#ffffff'],
-    ['Beat each depth\'s par time to earn an S rank', '#e3b8ff'],
-    ['WASD / arrows or click a corridor · Shift sprints', '#cbbf9e'],
+    ['Eight realms, par ranks, a journal of stamps + achievements', '#e3b8ff'],
+    [`WASD / click to walk · Shift sprints · daily seed #${state.seed}`, '#cbbf9e'],
   ];
   lines.forEach(([s2, c], i) => text(ctx, s2, cx, VIEW_Y + 212 + i * 35, 21, c, 'center', i === 0 ? 800 : 600));
   ctx.fillStyle = '#1f7a6d'; rr(ctx, START_BTN.x, START_BTN.y, START_BTN.w, START_BTN.h, 14); ctx.fill();
@@ -792,48 +1057,71 @@ function drawDepthClear(ctx, state, theme) {
        cx, VIEW_Y + 404, 24, '#ffffff', 'center', 700);
   text(ctx, `Next: Depth ${state.depth + 2} — ${DEPTHS[state.depth + 1].name} (bigger, more wardens)`,
        cx, VIEW_Y + 442, 21, theme.accent, 'center', 600);
+  text(ctx, `✦ journal stamped · achievements ★ ${state.achievements.length}/${ACHIEVEMENTS.length}`,
+       cx, VIEW_Y + 476, 18, '#ffe9a8', 'center', 700);
 }
 
 function drawEnd(ctx, state, theme) {
   ctx.fillStyle = 'rgba(6,8,14,0.84)'; ctx.fillRect(0, 0, VIEW_W, VIEW_H);
   const cx = VIEW_W / 2, won = state.mode === 'victory';
-  text(ctx, won ? 'YOU ESCAPED THE DEEP!' : 'THE LANTERN DIES', cx, 118, 62,
+  text(ctx, won ? 'YOU ESCAPED THE DEEP!' : 'THE LANTERN DIES', cx, 92, 58,
        won ? '#ffd23e' : '#ff7a66', 'center', 800, 'Georgia, serif');
-  text(ctx, state.endReason, cx, 166, 23, '#ffffff', 'center', 600);
-  ctx.fillStyle = 'rgba(10,12,20,0.92)'; rr(ctx, cx - 400, 196, 800, 392, 18); ctx.fill();
+  text(ctx, state.endReason, cx, 136, 22, '#ffffff', 'center', 600);
+  ctx.fillStyle = 'rgba(10,12,20,0.92)'; rr(ctx, cx - 430, 158, 860, 452, 18); ctx.fill();
   ctx.strokeStyle = theme.accent; ctx.lineWidth = 2; ctx.stroke();
   // the run rank, big and clear
   const rank = won ? (state.runRank || 'C') : '—';
   ctx.fillStyle = 'rgba(255,210,62,0.10)';
-  ctx.beginPath(); ctx.arc(cx - 262, 322, 84, 0, Math.PI * 2); ctx.fill();
+  ctx.beginPath(); ctx.arc(cx - 292, 282, 78, 0, Math.PI * 2); ctx.fill();
   ctx.strokeStyle = rank === 'S' ? '#ffd23e' : theme.accent; ctx.lineWidth = 5;
-  ctx.beginPath(); ctx.arc(cx - 262, 322, 84, 0, Math.PI * 2); ctx.stroke();
-  text(ctx, won ? 'RUN RANK' : 'DEPTHS', cx - 262, 228, 19, '#cbbf9e', 'center', 800);
-  text(ctx, rank, cx - 262, 328, 118, rank === 'S' ? '#ffd23e' : '#ffffff', 'center', 800, 'Georgia, serif');
-  text(ctx, won ? `par ${fmtTime(PAR_TOTAL)} · run ${fmtTime(state.totalTime)}` : `${state.depth} / 5 cleared`,
-       cx - 262, 436, 19, '#cbbf9e', 'center', 700);
-  text(ctx, 'FINAL SCORE', cx + 92, 252, 22, '#ffd98a', 'left', 800);
-  text(ctx, state.score.toLocaleString('en-GB'), cx + 92, 304, 58, '#ffd23e', 'left', 800);
+  ctx.beginPath(); ctx.arc(cx - 292, 282, 78, 0, Math.PI * 2); ctx.stroke();
+  text(ctx, won ? 'RUN RANK' : 'DEPTHS', cx - 292, 192, 19, '#cbbf9e', 'center', 800);
+  text(ctx, rank, cx - 292, 288, 110, rank === 'S' ? '#ffd23e' : '#ffffff', 'center', 800, 'Georgia, serif');
+  text(ctx, won ? `par ${fmtTime(PAR_TOTAL)} · run ${fmtTime(state.totalTime)}` : `${state.journal.filter(j => j.rank).length} / 8 cleared`,
+       cx - 292, 384, 19, '#cbbf9e', 'center', 700);
+  text(ctx, 'FINAL SCORE', cx - 150, 216, 22, '#ffd98a', 'left', 800);
+  text(ctx, state.score.toLocaleString('en-GB'), cx - 150, 268, 58, '#ffd23e', 'left', 800);
   text(ctx, won ? 'S beats par with treasure to spare' : 'the deep keeps your lantern… this time',
-       cx + 92, 348, 18, '#cbbf9e', 'left', 600);
+       cx - 150, 312, 18, '#cbbf9e', 'left', 600);
+  text(ctx, `seed #${state.seed} · same seed, same eight mazes`, cx - 150, 342, 17, '#8d9bb5', 'left', 600);
   ctx.strokeStyle = 'rgba(255,217,138,0.4)'; ctx.lineWidth = 2;
-  ctx.beginPath(); ctx.moveTo(cx - 356, 470); ctx.lineTo(cx + 356, 470); ctx.stroke();
+  ctx.beginPath(); ctx.moveTo(cx - 386, 404); ctx.lineTo(cx + 386, 404); ctx.stroke();
   const rows = [
-    ['Depths cleared', won ? '5 / 5' : `${state.depth} / 5`],
+    ['Depths cleared', `${state.journal.filter(j => j.rank).length} / 8`],
     ['Run time', fmtTime(state.totalTime)],
     ['Steps taken', String(Math.floor(state.steps))],
     ['Gems pocketed', String(state.gems)],
     ['Chests opened', String(state.chestsOpened)],
     ['Moonwells used', String(state.portalsUsed)],
-    ['Keys found', String(state.keysFound)],
+    ['Vine gates cut', String(state.vinesCut)],
+    ['Floors crumbled', String(state.floorsCrumbled)],
+    ['Moth mapped', `${state.mothMapped} cells`],
     ['Wardens stunned', String(state.wardensStunned)],
+    ['Keys found', String(state.keysFound)],
     ['Hearts left', String(Math.max(0, state.hearts))],
   ];
   rows.forEach(([k, v], i) => {
-    const colX = cx - 356 + (i % 3) * 248, y = 502 + Math.floor(i / 3) * 34;
-    text(ctx, k, colX, y, 17.5, '#cbbf9e', 'left', 600);
-    text(ctx, v, colX + 208, y, 20, '#ffffff', 'right', 800);
+    const colX = cx - 386 + (i % 4) * 198, y = 430 + Math.floor(i / 4) * 30;
+    text(ctx, k, colX, y, 15.5, '#cbbf9e', 'left', 600);
+    text(ctx, v, colX + 178, y, 18, '#ffffff', 'right', 800);
   });
+  // expedition journal: one stamp per depth, with its par rank
+  text(ctx, 'EXPEDITION JOURNAL', cx - 386, 512, 15, '#b9ac8d', 'left', 800);
+  const stamps = state.journal.filter(j => j.rank);
+  DEPTHS.forEach((d, i) => {
+    const jx = cx - 330 + i * 94, jy = 548;
+    const stamp = stamps.find(j => j.depth === i + 1);
+    ctx.fillStyle = stamp ? 'rgba(255,210,62,0.16)' : 'rgba(255,255,255,0.05)';
+    ctx.beginPath(); ctx.arc(jx, jy, 22, 0, Math.PI * 2); ctx.fill();
+    ctx.strokeStyle = stamp ? '#ffd23e' : 'rgba(255,255,255,0.2)'; ctx.lineWidth = 2.5; ctx.stroke();
+    text(ctx, stamp ? stamp.rank : '·', jx, jy + 1, 26, stamp ? '#ffd23e' : '#5c6478', 'center', 800, 'Georgia, serif');
+    text(ctx, d.name.replace(/^The /, '').split(' ')[0], jx, jy + 33, 13,
+         stamp ? '#e8dfc8' : '#5c6478', 'center', 700);
+  });
+  const achNames = ACHIEVEMENTS.filter(a => state.achievements.includes(a[0])).map(a => a[1]);
+  text(ctx, `★ Achievements ${state.achievements.length}/${ACHIEVEMENTS.length}` +
+            (achNames.length ? ' — ' + achNames.join(' · ') : ''),
+       cx, 598, 14.5, '#ffe9a8', 'center', 700);
   ctx.fillStyle = '#1f7a6d'; rr(ctx, AGAIN_BTN.x, AGAIN_BTN.y, AGAIN_BTN.w, AGAIN_BTN.h, 14); ctx.fill();
   ctx.strokeStyle = '#7fe8d8'; ctx.lineWidth = 2.5; ctx.stroke();
   text(ctx, 'PLAY AGAIN  (Space)', cx, AGAIN_BTN.y + 32, 26, '#ffffff', 'center', 800);

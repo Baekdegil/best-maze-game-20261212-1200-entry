@@ -1,15 +1,17 @@
-// Lanterndeep rules: a timed run down five mazes. Pure logic, no DOM —
+// Lanterndeep rules: a timed run down eight mazes. Pure logic, no DOM —
 // the browser loop, the screenshot staging and the node checks all drive
 // this same update(). Find the brass key, open the gate, reach the golden
 // exit before the lantern oil (the clock) runs out. Wardens patrol and
 // hunt — from depth 3 one of them is a faster hound; the bell stuns them
 // and maps the dark around you. Moonwell portals (depth 2+) fling you
-// across the maze, treasure chests pay out in dead ends, and every depth
-// has a par time feeding the S/A/B/C run rank.
+// across the maze, treasure chests pay out in dead ends, your lantern
+// moth scouts ahead and maps what it passes, cracked floors crumble
+// behind you, vine gates want the shears, and every depth has a par time
+// feeding the S/A/B/C run rank, the expedition journal and achievements.
 import { DEPTHS, PLAYER_SPEED, SPRINT_SPEED, WARDEN_SPEED, HOUND_SPEED_BONUS,
          HOUND_HUNT_RADIUS, WARDEN_HUNT_RADIUS, OIL_SECONDS, GEM_SCORE,
          KEY_SCORE, CHEST_SCORE, CHEST_OIL_SECONDS, PORTAL_COOLDOWN,
-         EXPLORE_SCORE, PAR_TOTAL } from './config.js';
+         EXPLORE_SCORE, PAR_TOTAL, VINE_SCORE, MOTH_SPEED } from './config.js';
 import { makeRng, shuffle } from './random.js';
 import { generateMaze, findTilePath, tileDistances, farCells, cellKey, cellTile } from './maze.js';
 
@@ -19,10 +21,13 @@ export function createRun(seed = 1) {
     mode: 'title', depth: 0, score: 0, steps: 0, totalTime: 0,
     hearts: 3, bells: 2, gems: 0, keysFound: 0, wardensStunned: 0,
     chestsOpened: 0, portalsUsed: 0, depthTime: 0, depthTimes: [],
+    vinesCut: 0, floorsCrumbled: 0, mothMapped: 0, shears: false,
+    journal: [], achievements: [], achToast: null, heartsAtDepthStart: 3,
+    crumbleToasted: false,
     lastDepthRank: '', runRank: '',
     time: 0, events: [], toast: null, clearTimer: 0, endReason: '',
     maze: null, player: null, wardens: [], pickups: [], gate: null,
-    portals: [], portalCooldown: 0,
+    portals: [], portalCooldown: 0, cracks: [], vines: [], moth: null,
     hasKey: false, explored: new Set(), trail: [], particles: [],
     timeLeft: 0, objective: '', objectiveDist: 0, objectiveCell: null,
     bellRingT: 0, shake: 0, waypoint: null, path: [], stamina: 1,
@@ -56,6 +61,13 @@ export function startDepth(state, depth) {
   state.depthTime = 0;
   state.portalCooldown = 0;
   state.portals = [];
+  state.cracks = [];
+  state.vines = [];
+  state.shears = false;
+  state.crumbleToasted = false;
+  state.heartsAtDepthStart = state.hearts;
+  state.moth = { x: startT.x + 1.3, y: startT.y + 0.5, tx: startT.x + 1.3,
+                 ty: startT.y + 0.5, repath: 0, flap: 0, trail: [] };
 
   // The gate bars a corridor on the solution route, about 60% of the way.
   const sol = maze.solution;
@@ -161,6 +173,68 @@ export function startDepth(state, depth) {
     state.pickups.push({ kind: 'trap', cx: c.x, cy: c.y, taken: false });
   }
 
+  // Shears hide on the key side of the gate; vine gates choke shortcut
+  // corridors elsewhere. A vine only ever blocks a corridor the maze can
+  // spare (every cell stays reachable with all vines shut and the gate
+  // open), so cutting one is a shortcut, never a requirement.
+  const shearsPool = shuffle(state.rng, maze.cells.filter(c =>
+    !taken.has(cellKey(c.x, c.y)) && preGateDist(c) > 8));
+  if (shearsPool.length) {
+    const sc = shearsPool[0];
+    taken.add(cellKey(sc.x, sc.y));
+    state.pickups.push({ kind: 'shears', cx: sc.x, cy: sc.y, taken: false });
+  }
+  const solEdges = new Set();
+  for (let i = 0; i + 1 < sol.length; i++) {
+    const ea = cellTile(sol[i].x, sol[i].y), eb = cellTile(sol[i + 1].x, sol[i + 1].y);
+    solEdges.add(cellKey((ea.x + eb.x) / 2, (ea.y + eb.y) / 2));
+  }
+  const mouths = [];
+  for (const c of maze.cells) for (const d of [{ dx: 1, dy: 0 }, { dx: 0, dy: 1 }]) {
+    const n = maze.at(c.x + d.dx, c.y + d.dy);
+    if (!n) continue;
+    const t = cellTile(c.x, c.y);
+    const mx = t.x + d.dx, my = t.y + d.dy;
+    if (maze.tiles[my * maze.tw + mx]) continue;              // wall, no corridor
+    if (solEdges.has(cellKey(mx, my))) continue;              // never the solution
+    if (mx === state.gate.x && my === state.gate.y) continue;
+    mouths.push({ x: mx, y: my });
+  }
+  shuffle(state.rng, mouths);
+  for (const mth of mouths) {
+    if (state.vines.length >= cfg.vines) break;
+    const blocked = new Set(state.vines.map(v => cellKey(v.x, v.y)));
+    blocked.add(cellKey(mth.x, mth.y));
+    const dist = tileDistances(maze, startT.x, startT.y, blocked);
+    const allCells = maze.cells.every(c => {
+      const t = cellTile(c.x, c.y);
+      return dist.has(cellKey(t.x, t.y));
+    });
+    // …and the key and shears must stay reachable before the gate opens:
+    // a vine may never seal off the only pre-gate route to either.
+    const preGateBlocked = new Set(blocked);
+    preGateBlocked.add(cellKey(state.gate.x, state.gate.y));
+    const preGate = tileDistances(maze, startT.x, startT.y, preGateBlocked);
+    const keyT = cellTile(keyCell.x, keyCell.y);
+    const shearsPk = state.pickups.find(pk => pk.kind === 'shears');
+    const shearsOk = !shearsPk ||
+      preGate.has(cellKey(shearsPk.cx * 2 + 1, shearsPk.cy * 2 + 1));
+    if (allCells && shearsOk && preGate.has(cellKey(keyT.x, keyT.y)))
+      state.vines.push({ x: mth.x, y: mth.y, cut: false });
+  }
+
+  // Cracked floors: off the solution route, never under a pickup, portal
+  // or the key. Crossing one collapses it behind you (see update) — but
+  // only when the key and exit stay reachable, so a depth can never be
+  // made unsolvable by a crumble.
+  const crackPool = shuffle(state.rng, maze.cells.filter(c =>
+    !taken.has(cellKey(c.x, c.y)) && !sol.some(sc => sc.x === c.x && sc.y === c.y) &&
+    Object.values(c.walls).filter(w => !w).length >= 2 && startDist(c) >= 10));
+  for (const c of crackPool.slice(0, cfg.cracks)) {
+    taken.add(cellKey(c.x, c.y));
+    state.cracks.push({ cx: c.x, cy: c.y, state: 'cracked' });
+  }
+
   // Wardens start far from the entrance, spread across the maze. From
   // depth 3 the first of them is a hound: faster, and it smells your
   // lantern from further away. The bell stuns it just the same.
@@ -201,13 +275,23 @@ export function depthRankFor(elapsed, par) {
 }
 export function runRankFor(totalTime, score) {
   const perf = 0.75 * (PAR_TOTAL / Math.max(1, totalTime)) +
-               0.25 * Math.min(1, score / 17000);
+               0.25 * Math.min(1, score / 26000);
   return perf >= 1.02 ? 'S' : perf >= 0.86 ? 'A' : perf >= 0.68 ? 'B' : 'C';
 }
 
 function gateBlocked(state) {
   return (!state.gate.open && !state.hasKey)
     ? new Set([cellKey(state.gate.x, state.gate.y)]) : null;
+}
+// Everything solid to pathfinding: the shut gate, uncut vine gates and
+// crumbled floors. The moth flies over all of it; you and the wardens
+// walk around.
+export function blockedTiles(state) {
+  const blocked = new Set(gateBlocked(state) ?? []);
+  for (const v of state.vines) if (!v.cut) blocked.add(cellKey(v.x, v.y));
+  for (const c of state.cracks)
+    if (c.state === 'collapsed') blocked.add(cellKey(c.cx * 2 + 1, c.cy * 2 + 1));
+  return blocked.size ? blocked : null;
 }
 
 export function updateObjective(state) {
@@ -216,11 +300,33 @@ export function updateObjective(state) {
   state.objective = state.hasKey ? 'Reach the golden EXIT!' : 'Find the brass KEY';
   const t = cellTile(target.x, target.y);
   const path = findTilePath(state.maze, Math.floor(state.player.x), Math.floor(state.player.y),
-                            t.x, t.y, gateBlocked(state));
+                            t.x, t.y, blockedTiles(state));
   state.objectiveDist = path.length ? Math.ceil((path.length - 1) / 2) : 0;
 }
 
 export function setToast(state, text) { state.toast = { text, t: 3.2 }; }
+
+// Achievements: earned once per run, shown as a gold banner and stamped
+// into the expedition journal on the victory screen.
+export const ACHIEVEMENTS = [
+  ['first-chest', 'First Chest'], ['moth-scout', 'Moth Scout'],
+  ['vinecutter', 'Vinecutter'], ['crumble', 'Mind the Floor'],
+  ['bell-ringer', 'Bell Ringer'], ['untouched', 'Untouched Depth'],
+  ['cartographer', 'Cartographer'], ['deep-delver', 'Deep Delver'],
+];
+export function award(state, id) {
+  if (state.achievements.includes(id)) return false;
+  state.achievements.push(id);
+  const name = ACHIEVEMENTS.find(a => a[0] === id)?.[1] ?? id;
+  state.achToast = { text: `★ ACHIEVEMENT — ${name}`, t: 3.4 };
+  state.score += 100;
+  state.events.push('achievement');
+  return true;
+}
+function stampJournal(state, label) {
+  if (!state.journal.some(j => j.label === label))
+    state.journal.push({ label, depth: state.depth + 1 });
+}
 
 export function setWaypoint(state, tileX, tileY, avoidWardens = false) {
   // Click-to-walk routes around moonwells (stepping in is a choice you make
@@ -233,7 +339,7 @@ export function setWaypoint(state, tileX, tileY, avoidWardens = false) {
   const exitT = cellTile(state.maze.exit.x, state.maze.exit.y);
   if (!(exitT.x === tileX && exitT.y === tileY))
     portalTiles.push(cellKey(exitT.x, exitT.y)); // never exit by accident en route
-  let blocked = gateBlocked(state);
+  let blocked = blockedTiles(state);
   if (portalTiles.length) blocked = new Set([...(blocked ?? []), ...portalTiles]);
   if (avoidWardens && state.wardens.some(w => w.stun <= 0)) {
     blocked = new Set(blocked ?? []);
@@ -249,7 +355,7 @@ export function setWaypoint(state, tileX, tileY, avoidWardens = false) {
                             tileX, tileY, blocked);
   if (!path.length) // only route is through a well or past a warden: take it
     path = findTilePath(state.maze, Math.floor(state.player.x), Math.floor(state.player.y),
-                        tileX, tileY, gateBlocked(state));
+                        tileX, tileY, blockedTiles(state));
   if (path.length > 1) {
     state.path = path.slice(1);
     state.waypoint = { x: tileX, y: tileY };
@@ -271,6 +377,7 @@ export function ringBell(state) {
       if (w.kind === 'hound') stunnedHound = true;
     }
   state.wardensStunned += stunned;
+  if (state.wardensStunned >= 3) award(state, 'bell-ringer');
   setToast(state, stunnedHound && stunned === 1 ? 'The bell stuns the HOUND — run!'
                 : stunned ? `The bell stuns ${stunned} warden${stunned > 1 ? 's' : ''} — run!`
                           : `The bell maps ${mapped} new cells`);
@@ -284,6 +391,9 @@ function solidAt(state, x, y) {
   if (tx < 0 || ty < 0 || tx >= m.tw || ty >= m.th) return true;
   if (m.tiles[ty * m.tw + tx]) return true;
   if (!state.gate.open && tx === state.gate.x && ty === state.gate.y) return true;
+  for (const v of state.vines) if (!v.cut && tx === v.x && ty === v.y) return true;
+  for (const c of state.cracks)
+    if (c.state === 'collapsed' && tx === c.cx * 2 + 1 && ty === c.cy * 2 + 1) return true;
   return false;
 }
 function circleHitsWall(state, x, y, r) {
@@ -329,9 +439,13 @@ function clearDepth(state) {
   state.score += bonus;
   state.depthTimes[state.depth] = state.depthTime;
   state.lastDepthRank = depthRankFor(state.depthTime, DEPTHS[state.depth].par);
+  state.journal.push({ label: DEPTHS[state.depth].name.replace(/^The /, ''),
+                       depth: state.depth + 1, rank: state.lastDepthRank });
+  if (state.hearts >= state.heartsAtDepthStart) award(state, 'untouched');
+  if (exploredPct(state) >= 75) award(state, 'cartographer');
   state.events.push('clear');
   if (state.depth >= DEPTHS.length - 1) {
-    endRun(state, true, 'You carried the lantern out of the Gloaming Heart.');
+    endRun(state, true, 'Eight depths down and back — you carried the lantern out.');
   } else {
     state.mode = 'depthclear';
     state.clearTimer = 2.4;
@@ -341,6 +455,7 @@ function clearDepth(state) {
 }
 export function advanceDepth(state) {
   startDepth(state, state.depth + 1);
+  if (state.depth >= 4) award(state, 'deep-delver');
   state.mode = 'playing';
   setToast(state, `Depth ${state.depth + 1}: ${DEPTHS[state.depth].name}`);
 }
@@ -348,6 +463,7 @@ export function advanceDepth(state) {
 export function update(state, dt, input = { dx: 0, dy: 0, sprint: false }) {
   state.time += dt;
   if (state.toast) { state.toast.t -= dt; if (state.toast.t <= 0) state.toast = null; }
+  if (state.achToast) { state.achToast.t -= dt; if (state.achToast.t <= 0) state.achToast = null; }
   if (state.bellRingT > 0) state.bellRingT -= dt;
   if (state.shake > 0) state.shake -= dt;
   for (const pt of state.particles) { pt.x += pt.vx * dt; pt.y += pt.vy * dt; pt.vy += 5 * dt; pt.life -= dt; }
@@ -448,6 +564,11 @@ export function update(state, dt, input = { dx: 0, dy: 0, sprint: false }) {
       setToast(state, oil ? `Treasure chest! +${CHEST_SCORE} and +${CHEST_OIL_SECONDS}s oil`
                           : `Treasure chest! +${CHEST_SCORE} and +1 bell`);
       state.events.push('chest'); burst(state, p.x, p.y, '#ffd23e', 24);
+      award(state, 'first-chest'); stampJournal(state, 'Treasure chest');
+    } else if (pk.kind === 'shears') {
+      state.shears = true;
+      setToast(state, 'Shears! Walk up to a VINE GATE to cut through');
+      state.events.push('shears'); burst(state, p.x, p.y, '#b8e986', 16);
     } else if (pk.kind === 'trap') {
       // Spikes cost time and speed, not a heart — the wardens do that.
       p.slow = 1.6;
@@ -478,11 +599,68 @@ export function update(state, dt, input = { dx: 0, dy: 0, sprint: false }) {
       burst(state, p.x, p.y, '#e3b8ff', 26);
       revealAround(state, 1.25);
       setToast(state, 'MOONWELL! Flung across the maze');
-      state.events.push('portal');
+      state.events.push('portal'); stampJournal(state, 'Moonwell ride');
       updateObjective(state);
       break;
     }
   }
+
+  // --- vine gates: with the shears, walking up to one cuts a shortcut
+  if (state.shears) for (const v of state.vines) {
+    if (v.cut) continue;
+    if (Math.hypot(p.x - (v.x + 0.5), p.y - (v.y + 0.5)) > 1.45) continue;
+    v.cut = true;
+    state.vinesCut++;
+    state.score += VINE_SCORE;
+    setToast(state, `Vines cut! A shortcut opens  +${VINE_SCORE}`);
+    state.events.push('vine');
+    burst(state, v.x + 0.5, v.y + 0.5, '#7fc46a', 20);
+    award(state, 'vinecutter'); stampJournal(state, 'Vine gate cut');
+    updateObjective(state);
+  }
+
+  // --- cracked floors crumble behind you once you are clear of them —
+  // but only if the key (while unheld) and the exit stay reachable with
+  // the pit in place, so the wrong turn costs a detour, never the run.
+  for (const c of state.cracks) {
+    if (c.state !== 'cracked') continue;
+    const cx = c.cx * 2 + 1.5, cy = c.cy * 2 + 1.5;
+    const d = Math.hypot(p.x - cx, p.y - cy);
+    if (d < 1.45) { c.touched = true; continue; }
+    if (!c.touched) continue;
+    const blocked = new Set(blockedTiles(state) ?? []);
+    blocked.add(cellKey(c.cx * 2 + 1, c.cy * 2 + 1));
+    const dist = tileDistances(state.maze, Math.floor(p.x), Math.floor(p.y), blocked);
+    const exitT2 = cellTile(state.maze.exit.x, state.maze.exit.y);
+    const keyT2 = cellTile(state.keyCell.x, state.keyCell.y);
+    // exit checked with the gate assumed open (the key opens it)
+    const openBlocked = new Set(blocked);
+    openBlocked.delete(cellKey(state.gate.x, state.gate.y));
+    const distOpen = tileDistances(state.maze, Math.floor(p.x), Math.floor(p.y), openBlocked);
+    const keyOk = state.hasKey || dist.has(cellKey(keyT2.x, keyT2.y));
+    const exitOk = distOpen.has(cellKey(exitT2.x, exitT2.y));
+    const wardenOnIt = state.wardens.some(w =>
+      Math.floor(w.x) === c.cx * 2 + 1 && Math.floor(w.y) === c.cy * 2 + 1);
+    if (!keyOk || !exitOk || wardenOnIt) continue; // stays cracked, for now
+    c.state = 'collapsed';
+    state.floorsCrumbled++;
+    state.shake = Math.max(state.shake, 0.25);
+    burst(state, cx, cy, '#8a7a5c', 18);
+    state.events.push('crumble');
+    if (!state.crumbleToasted) {
+      state.crumbleToasted = true;
+      setToast(state, 'The cracked floor CRUMBLES behind you!');
+    }
+    award(state, 'crumble'); stampJournal(state, 'Floor crumbled');
+    if (state.path.some(pt => pt.x === c.cx * 2 + 1 && pt.y === c.cy * 2 + 1)) {
+      state.path = []; state.waypoint = null;
+    }
+    updateObjective(state);
+  }
+
+  // --- the lantern moth: flies ahead along your route to the key/exit,
+  // mapping every cell it passes, then circles back to your light.
+  updateMoth(state, dt);
 
   // --- the exit
   const exitT = cellTile(state.maze.exit.x, state.maze.exit.y);
@@ -506,14 +684,14 @@ export function update(state, dt, input = { dx: 0, dy: 0, sprint: false }) {
         const c = state.maze.cells[Math.floor(state.rng() * state.maze.cells.length)];
         const t = cellTile(c.x, c.y); target = t;
       }
-      const path = findTilePath(state.maze, Math.floor(w.x), Math.floor(w.y), target.x, target.y);
+      const path = findTilePath(state.maze, Math.floor(w.x), Math.floor(w.y), target.x, target.y, blockedTiles(state));
       if (path.length > 1) w.path = path.slice(1);
     }
     if (w.path.length) {
       const next = w.path[0];
       const ddx = next.x + 0.5 - w.x, ddy = next.y + 0.5 - w.y;
       const dist = Math.hypot(ddx, ddy);
-      const sp = WARDEN_SPEED + state.depth * 0.18 + (w.hunting ? 0.4 : 0) +
+      const sp = WARDEN_SPEED + Math.min(state.depth, 4) * 0.18 + (w.hunting ? 0.4 : 0) +
                  (w.kind === 'hound' ? HOUND_SPEED_BONUS : 0);
       if (dist < 0.08) w.path.shift();
       else {
@@ -535,6 +713,55 @@ export function update(state, dt, input = { dx: 0, dy: 0, sprint: false }) {
 
   state.objectiveTimer = (state.objectiveTimer ?? 0) - dt;
   if (state.objectiveTimer <= 0) { state.objectiveTimer = 0.5; updateObjective(state); }
+}
+
+function updateMoth(state, dt) {
+  const moth = state.moth, p = state.player;
+  if (!moth) return;
+  moth.flap += dt * 16;
+  moth.cycle = (moth.cycle ?? 0) + dt;
+  moth.repath -= dt;
+  if (moth.repath <= 0) {
+    moth.repath = 0.8;
+    // scout ahead for two seconds, then circle back to your light
+    if (moth.cycle % 3.2 < 2.0) {
+      const target = state.hasKey ? state.maze.exit : state.keyCell;
+      const t = cellTile(target.x, target.y);
+      const path = findTilePath(state.maze, Math.floor(p.x), Math.floor(p.y),
+                                t.x, t.y, blockedTiles(state));
+      if (path.length > 4) {
+        const ahead = path[Math.min(path.length - 1, 7)];
+        moth.tx = ahead.x + 0.5; moth.ty = ahead.y + 0.5;
+      } else { moth.tx = p.x + 1.7; moth.ty = p.y - 1.0; }
+    } else { moth.tx = p.x + 1.7; moth.ty = p.y - 1.0; }
+  }
+  const dx = moth.tx - moth.x, dy = moth.ty - moth.y;
+  const dist = Math.hypot(dx, dy);
+  if (dist > 0.12) {
+    const sp = Math.min(MOTH_SPEED, 1.6 + dist * 1.8);
+    moth.x += dx / dist * sp * dt;
+    moth.y += dy / dist * sp * dt;
+  }
+  moth.trail.push({ x: moth.x, y: moth.y });
+  if (moth.trail.length > 26) moth.trail.shift();
+  // map the cells under its wings
+  if (Math.hypot(moth.x - p.x, moth.y - p.y) > 6.5) return;
+  const mcx = Math.floor((moth.x - 0.5) / 2), mcy = Math.floor((moth.y - 0.5) / 2);
+  let fresh = 0;
+  for (let y = mcy - 1; y <= mcy + 1; y++) for (let x = mcx - 1; x <= mcx + 1; x++) {
+    if (x < 0 || y < 0 || x >= state.maze.cols || y >= state.maze.rows) continue;
+    if (Math.hypot(x - mcx, y - mcy) > 0.5) continue;
+    if (!state.explored.has(cellKey(x, y))) {
+      state.explored.add(cellKey(x, y)); fresh++;
+    }
+  }
+  if (fresh) {
+    state.mothMapped += fresh;
+    state.score += fresh * EXPLORE_SCORE;
+    if (state.mothMapped >= 12) {
+      if (award(state, 'moth-scout')) stampJournal(state, 'Moth scouted ahead');
+    }
+  }
 }
 
 export function fmtTime(sec) {

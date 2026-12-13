@@ -1,4 +1,5 @@
-// Lanterndeep boot and the one loop. ?seed=N replays the same mazes,
+// Lanterndeep boot and the one loop. No seed means the daily seed;
+// ?seed=N replays the same eight mazes,
 // ?shot=cover|early|deep|victory stages a screenshot scene by playing the
 // real rules, ?test=1 plays a full scripted run and reports PASS/FAIL.
 import { VIEW_W, VIEW_H, TILE, VIEW_X, VIEW_Y } from './config.js';
@@ -9,7 +10,9 @@ import { stageShot, autopilotDepth } from './shots.js';
 import { ensureAudio, playEvent, footstep, toggleMute } from './audio.js';
 
 const params = new URLSearchParams(location.search);
-const seed = Number(params.get('seed') ?? 1) || 1;
+const now = new Date();
+const dailySeed = now.getFullYear() * 10000 + (now.getMonth() + 1) * 100 + now.getDate();
+const seed = Number(params.get('seed') ?? dailySeed) || dailySeed;
 const canvas = document.getElementById('game');
 const ctx = canvas.getContext('2d');
 canvas.width = VIEW_W; canvas.height = VIEW_H;
@@ -23,7 +26,7 @@ let stepAcc = 0;
 function drainEvents() {
   for (const e of state.events) playEvent(e);
   state.events.length = 0;
-  status.textContent = `${state.objective}. Depth ${state.depth + 1} of 5, score ${state.score}.`;
+  status.textContent = `${state.objective}. Depth ${state.depth + 1} of 8, score ${state.score}.`;
 }
 
 const input = createInput(canvas, VIEW_W, VIEW_H,
@@ -54,10 +57,10 @@ const input = createInput(canvas, VIEW_W, VIEW_H,
   });
 
 if (params.get('test')) {
-  // A full scripted run through the real rules: all five depths.
+  // A full scripted run through the real rules: all eight depths.
   startRun(state);
   const log = [];
-  for (let d = 0; d < 5 && state.mode !== 'victory' && state.mode !== 'gameover'; d++) {
+  for (let d = 0; d < 8 && state.mode !== 'victory' && state.mode !== 'gameover'; d++) {
     autopilotDepth(state);
     log.push(`depth ${d + 1}: mode=${state.mode} score=${state.score} hearts=${state.hearts}`);
   }

@@ -60,6 +60,10 @@ export function playEvent(name) {
                  tone(1318, 0.7, 'sine', 0.1, null, 0.04); break;
     case 'gate': noise(0.5, 0.2, 300); tone(130, 0.55, 'sawtooth', 0.08, 87); break;
     case 'hurt': tone(220, 0.3, 'sawtooth', 0.22, 110); noise(0.2, 0.18, 600); break;
+    case 'shears': tone(1175, 0.14, 'triangle', 0.2, 1568); tone(1568, 0.2, 'triangle', 0.18, null, 0.08); break;
+    case 'vine': noise(0.35, 0.16, 1400); tone(660, 0.25, 'triangle', 0.16, 990, 0.05); break;
+    case 'crumble': noise(0.55, 0.22, 260); tone(98, 0.5, 'sine', 0.2, 55); break;
+    case 'achievement': [1046, 1318, 1568].forEach((f, i) => tone(f, 0.3, 'triangle', 0.2, null, i * 0.09)); break;
     case 'waypoint': tone(740, 0.08, 'sine', 0.08); break;
     case 'clear': [523, 659, 784, 1046].forEach((f, i) => tone(f, 0.35, 'triangle', 0.22, null, i * 0.13)); break;
     case 'victory': [523, 659, 784, 1046, 1318, 1568].forEach((f, i) => tone(f, 0.5, 'triangle', 0.24, null, i * 0.16)); break;

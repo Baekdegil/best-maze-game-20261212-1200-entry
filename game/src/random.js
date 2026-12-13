@@ -1,4 +1,4 @@
-// Seeded RNG (mulberry32): ?seed=N replays the same five mazes.
+// Seeded RNG (mulberry32): ?seed=N replays the same eight mazes.
 export function makeRng(seed) {
   let a = (seed >>> 0) || 1;
   return function rng() {
