@@ -1,8 +1,8 @@
 # Lanterndeep
 
 [![make.fun bounty](https://make.fun/badge/best-maze-game-20261212-1200.svg)](https://make.fun/bounty/best-maze-game-20261212-1200)
-[![make.fun rank](https://make.fun/badge/best-maze-game-20261212-1200/marianofowler/best-maze-game-20261212-1200-entry/rank.svg)](https://make.fun/bounty/best-maze-game-20261212-1200)
-[![make.fun reward](https://make.fun/badge/best-maze-game-20261212-1200/marianofowler/best-maze-game-20261212-1200-entry/reward.svg)](https://make.fun/bounty/best-maze-game-20261212-1200)
+[![make.fun rank](https://make.fun/badge/best-maze-game-20261212-1200/Baekdegil/best-maze-game-20261212-1200-entry/rank.svg)](https://make.fun/bounty/best-maze-game-20261212-1200)
+[![make.fun reward](https://make.fun/badge/best-maze-game-20261212-1200/Baekdegil/best-maze-game-20261212-1200-entry/reward.svg)](https://make.fun/bounty/best-maze-game-20261212-1200)
 
 Entry for the make.fun bounty [Make the best maze game](https://make.fun/bounty/best-maze-game-20261212-1200).
 
