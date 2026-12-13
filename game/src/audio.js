@@ -54,6 +54,8 @@ export function playEvent(name) {
     case 'gem': tone(1568, 0.16, 'sine', 0.2, 2093); break;
     case 'oil': tone(523, 0.2, 'sine', 0.18, 784); break;
     case 'bellPickup': tone(1046, 0.3, 'sine', 0.2); break;
+    case 'chest': [784, 988, 1175, 1568].forEach((f, i) => tone(f, 0.28, 'triangle', 0.22, null, i * 0.09)); break;
+    case 'portal': tone(392, 0.55, 'sine', 0.24, 1568); tone(1568, 0.4, 'sine', 0.14, 587, 0.3); break;
     case 'bell': tone(659, 1.1, 'sine', 0.3); tone(987, 0.9, 'sine', 0.16, null, 0.02);
                  tone(1318, 0.7, 'sine', 0.1, null, 0.04); break;
     case 'gate': noise(0.5, 0.2, 300); tone(130, 0.55, 'sawtooth', 0.08, 87); break;

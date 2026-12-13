@@ -2,9 +2,14 @@
 // the browser loop, the screenshot staging and the node checks all drive
 // this same update(). Find the brass key, open the gate, reach the golden
 // exit before the lantern oil (the clock) runs out. Wardens patrol and
-// hunt; the bell stuns them and maps the dark around you.
-import { DEPTHS, PLAYER_SPEED, SPRINT_SPEED, WARDEN_SPEED, OIL_SECONDS,
-         GEM_SCORE, KEY_SCORE, EXPLORE_SCORE } from './config.js';
+// hunt — from depth 3 one of them is a faster hound; the bell stuns them
+// and maps the dark around you. Moonwell portals (depth 2+) fling you
+// across the maze, treasure chests pay out in dead ends, and every depth
+// has a par time feeding the S/A/B/C run rank.
+import { DEPTHS, PLAYER_SPEED, SPRINT_SPEED, WARDEN_SPEED, HOUND_SPEED_BONUS,
+         HOUND_HUNT_RADIUS, WARDEN_HUNT_RADIUS, OIL_SECONDS, GEM_SCORE,
+         KEY_SCORE, CHEST_SCORE, CHEST_OIL_SECONDS, PORTAL_COOLDOWN,
+         EXPLORE_SCORE, PAR_TOTAL } from './config.js';
 import { makeRng, shuffle } from './random.js';
 import { generateMaze, findTilePath, tileDistances, farCells, cellKey, cellTile } from './maze.js';
 
@@ -13,8 +18,11 @@ export function createRun(seed = 1) {
     seed, rng: makeRng(seed * 2654435761),
     mode: 'title', depth: 0, score: 0, steps: 0, totalTime: 0,
     hearts: 3, bells: 2, gems: 0, keysFound: 0, wardensStunned: 0,
+    chestsOpened: 0, portalsUsed: 0, depthTime: 0, depthTimes: [],
+    lastDepthRank: '', runRank: '',
     time: 0, events: [], toast: null, clearTimer: 0, endReason: '',
     maze: null, player: null, wardens: [], pickups: [], gate: null,
+    portals: [], portalCooldown: 0,
     hasKey: false, explored: new Set(), trail: [], particles: [],
     timeLeft: 0, objective: '', objectiveDist: 0, objectiveCell: null,
     bellRingT: 0, shake: 0, waypoint: null, path: [], stamina: 1,
@@ -45,6 +53,9 @@ export function startDepth(state, depth) {
   state.trail = [];
   state.path = []; state.waypoint = null;
   state.stamina = 1;
+  state.depthTime = 0;
+  state.portalCooldown = 0;
+  state.portals = [];
 
   // The gate bars a corridor on the solution route, about 60% of the way.
   const sol = maze.solution;
@@ -65,6 +76,62 @@ export function startDepth(state, depth) {
   taken.add(cellKey(keyCell.x, keyCell.y));
   state.pickups = [{ kind: 'key', cx: keyCell.x, cy: keyCell.y, taken: false }];
   state.keyCell = keyCell;
+
+  // Treasure chests hide in dead ends: one rewards the key hunt on the near
+  // side of the gate, the other waits far off the route. +300, and
+  // alternately +10s of oil or +1 bell when cracked open.
+  const distFromStart = tileDistances(maze, startT.x, startT.y);
+  const startDist = c => distFromStart.get(cellKey(c.x * 2 + 1, c.y * 2 + 1)) ?? -1;
+  const preGateDist = c => reach.get(cellKey(c.x * 2 + 1, c.y * 2 + 1)) ?? -1;
+  const euclid = (a, b) => Math.hypot(a.x - b.x, a.y - b.y);
+  const chestCells = [];
+  const pickChest = scoreFn => {
+    let pool = shuffle(state.rng, maze.deadEnds.filter(c => !taken.has(cellKey(c.x, c.y))));
+    if (!pool.length)
+      pool = shuffle(state.rng, maze.cells.filter(c =>
+        !taken.has(cellKey(c.x, c.y)) && startDist(c) >= 12));
+    pool.sort((a, b) => scoreFn(b) - scoreFn(a));
+    const cell = pool[0];
+    if (cell) {
+      taken.add(cellKey(cell.x, cell.y));
+      chestCells.push(cell);
+      state.pickups.push({ kind: 'chest', cx: cell.x, cy: cell.y, taken: false });
+    }
+  };
+  pickChest(c => (preGateDist(c) > 8 ? 40 : 0) + Math.min(startDist(c), 24) - euclid(c, keyCell) * 4);
+  pickChest(c => Math.min(startDist(c), 34) +
+                 (chestCells.length ? euclid(c, chestCells[0]) * 2.5 : 0));
+
+  // A moonwell pair from depth 2: one well on the key side of the gate, its
+  // twin as far across the maze as the stone allows (usually past the gate —
+  // the exit still wants the key). Step in and you are flung to the twin.
+  if (depth >= 1) {
+    const onSolution = new Set(sol.map(c => cellKey(c.x, c.y)));
+    const wellScore = c => Math.min(startDist(c), 36) +
+      (maze.deadEnds.includes(c) ? 10 : 0) + (onSolution.has(cellKey(c.x, c.y)) ? -14 : 0);
+    const poolA = shuffle(state.rng, maze.cells.filter(c =>
+      !taken.has(cellKey(c.x, c.y)) && startDist(c) >= 12));
+    poolA.sort((a, b) => (wellScore(b) + (preGateDist(b) > 8 ? 12 : 0)) -
+                         (wellScore(a) + (preGateDist(a) > 8 ? 12 : 0)));
+    const wellA = poolA[Math.floor(state.rng() * Math.min(3, poolA.length))];
+    if (wellA) {
+      taken.add(cellKey(wellA.x, wellA.y));
+      const aT = cellTile(wellA.x, wellA.y);
+      const distFromA = tileDistances(maze, aT.x, aT.y);
+      const poolB = shuffle(state.rng, maze.cells.filter(c =>
+        !taken.has(cellKey(c.x, c.y)) && startDist(c) >= 12));
+      poolB.sort((a, b) =>
+        ((distFromA.get(cellKey(b.x * 2 + 1, b.y * 2 + 1)) ?? 0) + wellScore(b) +
+         (preGateDist(b) < 0 ? 10 : 0)) -
+        ((distFromA.get(cellKey(a.x * 2 + 1, a.y * 2 + 1)) ?? 0) + wellScore(a) +
+         (preGateDist(a) < 0 ? 10 : 0)));
+      const wellB = poolB[Math.floor(state.rng() * Math.min(3, poolB.length))];
+      if (wellB) {
+        taken.add(cellKey(wellB.x, wellB.y));
+        state.portals = [{ cx: wellA.x, cy: wellA.y }, { cx: wellB.x, cy: wellB.y }];
+      }
+    }
+  }
 
   const place = (kind, count, minTiles) => {
     for (const c of farCells(state.rng, maze, startT, minTiles, count, taken)) {
@@ -94,11 +161,14 @@ export function startDepth(state, depth) {
     state.pickups.push({ kind: 'trap', cx: c.x, cy: c.y, taken: false });
   }
 
-  // Wardens start far from the entrance, spread across the maze.
-  state.wardens = farCells(state.rng, maze, startT, 22, cfg.wardens, taken).map(c => {
+  // Wardens start far from the entrance, spread across the maze. From
+  // depth 3 the first of them is a hound: faster, and it smells your
+  // lantern from further away. The bell stuns it just the same.
+  state.wardens = farCells(state.rng, maze, startT, 22, cfg.wardens, taken).map((c, i) => {
     const t = cellTile(c.x, c.y);
     return { x: t.x + 0.5, y: t.y + 0.5, path: [], repath: state.rng() * 0.4,
-             stun: 0, hunting: false, dirX: -1, dirY: 0, walkPhase: state.rng() * 6 };
+             stun: 0, hunting: false, dirX: -1, dirY: 0, walkPhase: state.rng() * 6,
+             kind: (depth >= 2 && i === 0) ? 'hound' : 'warden' };
   });
 
   revealAround(state, 1.25);
@@ -123,6 +193,18 @@ function revealAround(state, radiusCells) {
 export const exploredPct = state =>
   Math.round(100 * state.explored.size / (state.maze.cols * state.maze.rows));
 
+// Par ranks: beat the depth's par time for an S. The run rank blends total
+// time against the summed pars (75%) with the final score (25%).
+export function depthRankFor(elapsed, par) {
+  const ratio = par / Math.max(1, elapsed);
+  return ratio >= 1.05 ? 'S' : ratio >= 0.85 ? 'A' : ratio >= 0.62 ? 'B' : 'C';
+}
+export function runRankFor(totalTime, score) {
+  const perf = 0.75 * (PAR_TOTAL / Math.max(1, totalTime)) +
+               0.25 * Math.min(1, score / 17000);
+  return perf >= 1.02 ? 'S' : perf >= 0.86 ? 'A' : perf >= 0.68 ? 'B' : 'C';
+}
+
 function gateBlocked(state) {
   return (!state.gate.open && !state.hasKey)
     ? new Set([cellKey(state.gate.x, state.gate.y)]) : null;
@@ -141,7 +223,18 @@ export function updateObjective(state) {
 export function setToast(state, text) { state.toast = { text, t: 3.2 }; }
 
 export function setWaypoint(state, tileX, tileY, avoidWardens = false) {
+  // Click-to-walk routes around moonwells (stepping in is a choice you make
+  // by clicking the well itself, or walking in with the keys) — otherwise a
+  // path that clips a well would fling you mid-route and loop.
+  const portalTiles = state.portals
+    .map(w => cellTile(w.cx, w.cy))
+    .filter(t => !(t.x === tileX && t.y === tileY))
+    .map(t => cellKey(t.x, t.y));
+  const exitT = cellTile(state.maze.exit.x, state.maze.exit.y);
+  if (!(exitT.x === tileX && exitT.y === tileY))
+    portalTiles.push(cellKey(exitT.x, exitT.y)); // never exit by accident en route
   let blocked = gateBlocked(state);
+  if (portalTiles.length) blocked = new Set([...(blocked ?? []), ...portalTiles]);
   if (avoidWardens && state.wardens.some(w => w.stun <= 0)) {
     blocked = new Set(blocked ?? []);
     for (const w of state.wardens) {
@@ -154,7 +247,7 @@ export function setWaypoint(state, tileX, tileY, avoidWardens = false) {
   }
   let path = findTilePath(state.maze, Math.floor(state.player.x), Math.floor(state.player.y),
                             tileX, tileY, blocked);
-  if (!path.length && avoidWardens)
+  if (!path.length) // only route is through a well or past a warden: take it
     path = findTilePath(state.maze, Math.floor(state.player.x), Math.floor(state.player.y),
                         tileX, tileY, gateBlocked(state));
   if (path.length > 1) {
@@ -171,13 +264,15 @@ export function ringBell(state) {
   state.bells--;
   state.bellRingT = 0.9;
   const mapped = revealAround(state, 4.5);
-  let stunned = 0;
+  let stunned = 0, stunnedHound = false;
   for (const w of state.wardens)
     if (Math.hypot(w.x - state.player.x, w.y - state.player.y) < 11) {
       w.stun = Math.max(w.stun, 3.5); stunned++;
+      if (w.kind === 'hound') stunnedHound = true;
     }
   state.wardensStunned += stunned;
-  setToast(state, stunned ? `The bell stuns ${stunned} warden${stunned > 1 ? 's' : ''} — run!`
+  setToast(state, stunnedHound && stunned === 1 ? 'The bell stuns the HOUND — run!'
+                : stunned ? `The bell stuns ${stunned} warden${stunned > 1 ? 's' : ''} — run!`
                           : `The bell maps ${mapped} new cells`);
   state.events.push('bell');
   return true;
@@ -212,7 +307,8 @@ function hurt(state, why) {
   state.hearts--;
   state.timeLeft = Math.max(0, state.timeLeft - 5);
   p.invuln = 3; state.shake = 0.45;
-  setToast(state, why === 'warden' ? 'A warden catches you! −1 heart, −5s' : 'Spikes! −1 heart, −5s');
+  setToast(state, why === 'hound' ? 'The HOUND mauls you! −1 heart, −5s'
+                : why === 'warden' ? 'A warden catches you! −1 heart, −5s' : 'Spikes! −1 heart, −5s');
   state.events.push('hurt');
   burst(state, p.x, p.y, '#ff6b5e', 16);
   if (state.hearts <= 0) endRun(state, false, 'The wardens dragged your lantern down.');
@@ -221,13 +317,18 @@ function hurt(state, why) {
 function endRun(state, won, reason) {
   state.mode = won ? 'victory' : 'gameover';
   state.endReason = reason;
-  if (won) state.score += 1500 + state.hearts * 300 + state.bells * 100;
+  if (won) {
+    state.score += 1500 + state.hearts * 300 + state.bells * 100;
+    state.runRank = runRankFor(state.totalTime, state.score);
+  }
   state.events.push(won ? 'victory' : 'gameover');
 }
 
 function clearDepth(state) {
   const bonus = 800 + Math.round(state.timeLeft) * 10;
   state.score += bonus;
+  state.depthTimes[state.depth] = state.depthTime;
+  state.lastDepthRank = depthRankFor(state.depthTime, DEPTHS[state.depth].par);
   state.events.push('clear');
   if (state.depth >= DEPTHS.length - 1) {
     endRun(state, true, 'You carried the lantern out of the Gloaming Heart.');
@@ -235,7 +336,7 @@ function clearDepth(state) {
     state.mode = 'depthclear';
     state.clearTimer = 2.4;
     state.clearBonus = bonus;
-    if (state.hearts < 5) state.hearts++; // a heart back for the next depth
+    state.hearts = state.hearts < 3 ? 3 : Math.min(5, state.hearts + 1); // hearts refill below
   }
 }
 export function advanceDepth(state) {
@@ -259,6 +360,8 @@ export function update(state, dt, input = { dx: 0, dy: 0, sprint: false }) {
   if (state.mode !== 'playing') return;
 
   state.totalTime += dt;
+  state.depthTime += dt;
+  if (state.portalCooldown > 0) state.portalCooldown -= dt;
   state.timeLeft -= dt;
   if (state.timeLeft <= 0) {
     state.timeLeft = 0;
@@ -336,10 +439,49 @@ export function update(state, dt, input = { dx: 0, dy: 0, sprint: false }) {
       state.hearts = Math.min(5, state.hearts + 1);
       setToast(state, 'A spare heart — you can take one more hit');
       state.events.push('oil'); burst(state, p.x, p.y, '#ff5e6c', 16);
+    } else if (pk.kind === 'chest') {
+      // +300, and alternately oil or a bell — the dead end pays either way.
+      const oil = state.chestsOpened % 2 === 0;
+      state.chestsOpened++;
+      state.score += CHEST_SCORE;
+      if (oil) state.timeLeft += CHEST_OIL_SECONDS; else state.bells++;
+      setToast(state, oil ? `Treasure chest! +${CHEST_SCORE} and +${CHEST_OIL_SECONDS}s oil`
+                          : `Treasure chest! +${CHEST_SCORE} and +1 bell`);
+      state.events.push('chest'); burst(state, p.x, p.y, '#ffd23e', 24);
     } else if (pk.kind === 'trap') {
-      p.slow = 1.6; hurt(state, 'trap');
+      // Spikes cost time and speed, not a heart — the wardens do that.
+      p.slow = 1.6;
+      if (p.invuln <= 0) {
+        state.timeLeft = Math.max(0, state.timeLeft - 5);
+        p.invuln = 1; state.shake = 0.35;
+        setToast(state, 'Spikes! −5s and slowed');
+        state.events.push('hurt');
+        burst(state, p.x, p.y, '#ff6b5e', 12);
+      }
     }
     updateObjective(state);
+  }
+
+  // --- moonwells: step in, get flung to the twin well across the maze.
+  // The cooldown stops the destination well firing straight back.
+  if (state.portalCooldown <= 0 && state.portals.length === 2) {
+    for (let i = 0; i < 2; i++) {
+      const t = cellTile(state.portals[i].cx, state.portals[i].cy);
+      if (Math.hypot(p.x - (t.x + 0.5), p.y - (t.y + 0.5)) > 0.55) continue;
+      const twin = cellTile(state.portals[1 - i].cx, state.portals[1 - i].cy);
+      burst(state, p.x, p.y, '#7fe8ff', 26);
+      p.x = twin.x + 0.5; p.y = twin.y + 0.5;
+      p.invuln = Math.max(p.invuln, 0.6);
+      state.path = []; state.waypoint = null;
+      state.portalCooldown = PORTAL_COOLDOWN;
+      state.portalsUsed++;
+      burst(state, p.x, p.y, '#e3b8ff', 26);
+      revealAround(state, 1.25);
+      setToast(state, 'MOONWELL! Flung across the maze');
+      state.events.push('portal');
+      updateObjective(state);
+      break;
+    }
   }
 
   // --- the exit
@@ -356,7 +498,7 @@ export function update(state, dt, input = { dx: 0, dy: 0, sprint: false }) {
     const distP = Math.hypot(w.x - p.x, w.y - p.y);
     if (w.repath <= 0 || !w.path.length) {
       w.repath = 0.45;
-      const hunting = distP < 8.5;
+      const hunting = distP < (w.kind === 'hound' ? HOUND_HUNT_RADIUS : WARDEN_HUNT_RADIUS);
       w.hunting = hunting;
       let target;
       if (hunting) target = { x: Math.floor(p.x), y: Math.floor(p.y) };
@@ -371,7 +513,8 @@ export function update(state, dt, input = { dx: 0, dy: 0, sprint: false }) {
       const next = w.path[0];
       const ddx = next.x + 0.5 - w.x, ddy = next.y + 0.5 - w.y;
       const dist = Math.hypot(ddx, ddy);
-      const sp = WARDEN_SPEED + state.depth * 0.22 + (w.hunting ? 0.45 : 0);
+      const sp = WARDEN_SPEED + state.depth * 0.18 + (w.hunting ? 0.4 : 0) +
+                 (w.kind === 'hound' ? HOUND_SPEED_BONUS : 0);
       if (dist < 0.08) w.path.shift();
       else {
         w.dirX = ddx / dist; w.dirY = ddy / dist;
@@ -380,7 +523,7 @@ export function update(state, dt, input = { dx: 0, dy: 0, sprint: false }) {
       }
     }
     if (distP < 0.58 && p.invuln <= 0) {
-      hurt(state, 'warden');
+      hurt(state, w.kind === 'hound' ? 'hound' : 'warden');
       // knocked back the way you came; the warden recoils too
       const a = Math.atan2(p.y - w.y, p.x - w.x);
       const nx = p.x + Math.cos(a) * 1.1, ny = p.y + Math.sin(a) * 1.1;

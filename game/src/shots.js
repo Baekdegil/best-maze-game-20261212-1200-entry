@@ -2,26 +2,29 @@
 // the real rules forward with click-to-walk pathfinding — no scene is
 // painted by hand. ?shot=cover|early|deep|victory&seed=1
 import { update, setWaypoint, ringBell, startDepth, startRun } from './world.js';
-import { cellTile, tileDistances, cellKey } from './maze.js';
+import { cellTile, tileDistances, cellKey, findTilePath } from './maze.js';
+import { VIEW_TILES_X, VIEW_TILES_Y } from './config.js';
 
 const DT = 1 / 30;
 
 // Walk toward the current objective (key, then exit), sprinting, ringing
 // the bell when a warden closes in. Returns when the target is reached,
 // the depth ends, or the step budget runs out.
-export function autopilotTo(state, cell, maxSteps = 4000) {
+export function autopilotTo(state, cell, maxSteps = 4000, opts = {}) {
   const t = cellTile(cell.x, cell.y);
+  const portalsBefore = state.portalsUsed;
   setWaypoint(state, t.x, t.y, true);
   for (let i = 0; i < maxSteps && state.mode === 'playing'; i++) {
     const p = state.player;
     const nearWarden = state.wardens.some(w => w.stun <= 0 &&
       Math.hypot(w.x - p.x, w.y - p.y) < 3.4);
-    if (nearWarden && state.bells > 0) ringBell(state);
+    if (nearWarden && state.bells > 0 && !opts.preserveBells) ringBell(state);
     else if (nearWarden) fleeWardens(state); // no bell: break away, then resume
     if (i % 18 === 0) setWaypoint(state, t.x, t.y, true); // reroute round wardens
     if (!state.path.length && !setWaypoint(state, t.x, t.y, true)) break;
     update(state, DT, { dx: 0, dy: 0, sprint: true });
-    if (Math.hypot(p.x - (t.x + 0.5), p.y - (t.y + 0.5)) < 0.7) break;
+    if (state.portalsUsed !== portalsBefore) break; // moonwell: re-aim from the twin
+    if (Math.hypot(p.x - (t.x + 0.5), p.y - (t.y + 0.5)) < 0.42) break;
   }
   state.events.length = 0;
 }
@@ -32,7 +35,14 @@ function fleeWardens(state) {
   const p = state.player;
   const dist = tileDistances(state.maze, Math.floor(p.x), Math.floor(p.y));
   let best = null, bestScore = -1;
+  const noFlee = new Set([
+    cellKey(state.maze.exit.x, state.maze.exit.y),
+    ...state.portals.map(w => cellKey(w.cx, w.cy)),
+    ...state.pickups.filter(pk => !pk.taken && pk.kind === 'trap')
+      .map(pk => cellKey(pk.cx, pk.cy)),
+  ]);
   for (const c of state.maze.cells) {
+    if (noFlee.has(cellKey(c.x, c.y))) continue;
     const t = cellTile(c.x, c.y);
     const d = dist.get(cellKey(t.x, t.y)) ?? 999;
     if (d < 6 || d > 22) continue;
@@ -56,7 +66,19 @@ export function autopilotDepth(state) {
     const before = { x: state.player.x, y: state.player.y, key: state.hasKey };
     autopilotTo(state, state.hasKey ? state.maze.exit : state.keyCell, 3000);
     const moved = Math.hypot(state.player.x - before.x, state.player.y - before.y);
-    if (state.mode === 'playing' && moved < 1 && state.hasKey === before.key) break; // stuck
+    if (state.mode === 'playing' && moved < 1 && state.hasKey === before.key) {
+      if (state.portals.length === 2 && state.portalCooldown <= 0) {
+        const p = state.player;
+        const near = state.portals
+          .map(w => ({ x: w.cx, y: w.cy }))
+          .sort((a, b) => Math.hypot(a.x * 2 + 1.5 - p.x, a.y * 2 + 1.5 - p.y) -
+                          Math.hypot(b.x * 2 + 1.5 - p.x, b.y * 2 + 1.5 - p.y))[0];
+        const usedBefore = state.portalsUsed;
+        autopilotTo(state, near, 3000);
+        if (state.portalsUsed !== usedBefore) continue; // back on the key side: retry
+      }
+      break; // stuck
+    }
   }
   // ride out the depth-clear banner into the next depth
   for (let i = 0; i < 200 && state.mode === 'depthclear'; i++) update(state, DT);
@@ -74,58 +96,237 @@ function collectNearestGem(state) {
   if (gems.length) autopilotTo(state, { x: gems[0].cx, y: gems[0].cy }, 2600);
 }
 
+// --- screenshot framing helpers -------------------------------------------
+// The camera the renderer will use if the player stands at (px, py).
+function cameraAt(state, px, py) {
+  const m = state.maze;
+  const clamp = (v, hi) => Math.max(0, Math.min(hi, v));
+  return {
+    x: clamp(px - VIEW_TILES_X / 2, Math.max(0, m.tw - VIEW_TILES_X)),
+    y: clamp(py - VIEW_TILES_Y / 2, Math.max(0, m.th - VIEW_TILES_Y)),
+  };
+}
+function cellInFrame(state, cell, cam) {
+  const t = cellTile(cell.x ?? cell.cx, cell.y ?? cell.cy);
+  return t.x + 0.5 > cam.x + 0.7 && t.x + 0.5 < cam.x + VIEW_TILES_X - 0.7 &&
+         t.y + 0.5 > cam.y + 0.6 && t.y + 0.5 < cam.y + VIEW_TILES_Y - 0.6;
+}
+
+// Walk to a reachable cell that puts every target cell in the camera frame
+// (a chest beside the key, the open exit, a moonwell), without stepping on
+// the targets themselves on the way. Scenes are still reached by playing.
+function goToViewpoint(state, targets, bonusCells = [], opts = {}) {
+  const m = state.maze, p = state.player;
+  const blocked = new Set();
+  if (!state.gate.open && !state.hasKey) blocked.add(cellKey(state.gate.x, state.gate.y));
+  for (const w of state.portals) { const t = cellTile(w.cx, w.cy); blocked.add(cellKey(t.x, t.y)); }
+  const protectedTiles = new Set();
+  for (const pk of state.pickups)
+    if (!pk.taken && (pk.kind === 'chest' || pk.kind === 'key')) {
+      const t = cellTile(pk.cx, pk.cy); protectedTiles.add(cellKey(t.x, t.y));
+    }
+  if (state.hasKey) { const t = cellTile(m.exit.x, m.exit.y); protectedTiles.add(cellKey(t.x, t.y)); }
+  const targetKeys = new Set(targets.map(c => cellKey(c.x ?? c.cx, c.y ?? c.cy)));
+
+  const ranked = [];
+  for (const c of m.cells) {
+    if (targetKeys.has(cellKey(c.x, c.y))) continue;
+    const t = cellTile(c.x, c.y);
+    if (protectedTiles.has(cellKey(t.x, t.y)) || blocked.has(cellKey(t.x, t.y))) continue;
+    const cam = cameraAt(state, t.x + 0.5, t.y + 0.5);
+    if (!targets.every(tc => cellInFrame(state, tc, cam))) continue;
+    const path = findTilePath(m, Math.floor(p.x), Math.floor(p.y), t.x, t.y, blocked);
+    if (!path.length) continue;
+    if (path.some(pt => protectedTiles.has(cellKey(pt.x, pt.y)))) continue;
+    let margin = 99;
+    for (const tc of targets) {
+      const tt = cellTile(tc.x ?? tc.cx, tc.y ?? tc.cy);
+      margin = Math.min(margin, tt.x + 0.5 - cam.x, cam.x + VIEW_TILES_X - tt.x - 0.5,
+                        tt.y + 0.5 - cam.y, cam.y + VIEW_TILES_Y - tt.y - 0.5);
+    }
+    const bonus = bonusCells.filter(bc => cellInFrame(state, bc, cam)).length * 7;
+    const playerMargin = Math.min(t.x + 0.5 - cam.x, cam.x + VIEW_TILES_X - t.x - 0.5,
+                                  t.y + 0.5 - cam.y, cam.y + VIEW_TILES_Y - t.y - 0.5);
+    const score = margin * 9 + bonus - path.length * 0.32 +
+                  Math.min(playerMargin, 3.2) * 5 +
+                  (state.explored.has(cellKey(c.x, c.y)) ? 2 : 0);
+    ranked.push({ cell: c, score });
+  }
+  ranked.sort((a, b) => b.score - a.score);
+  for (const { cell } of ranked.slice(0, 6)) {
+    autopilotTo(state, cell, 3200, opts);
+    if (state.mode !== 'playing') return false;
+    const cam = cameraAt(state, state.player.x, state.player.y);
+    if (targets.every(tc => cellInFrame(state, tc, cam))) return true;
+  }
+  return false;
+}
+
+// Play depths 1–2, then on depth 3 take the key, ride the moonwell and
+// crack the nearest chest — the counted mechanics, played for real.
+function playToDepth3Detour(state) {
+  autopilotDepth(state); autopilotDepth(state);
+  for (let i = 0; i < 4 && !state.hasKey && state.mode === 'playing'; i++)
+    autopilotTo(state, state.keyCell, 3200);
+  if (state.mode === 'playing' && state.portals.length === 2)
+    autopilotTo(state, { x: state.portals[0].cx, y: state.portals[0].cy }, 3200);
+  const chest = state.pickups.filter(pk => pk.kind === 'chest' && !pk.taken)
+    .sort((a, b) => Math.hypot(a.cx - state.player.x / 2, a.cy - state.player.y / 2) -
+                    Math.hypot(b.cx - state.player.x / 2, b.cy - state.player.y / 2))[0];
+  if (chest && state.mode === 'playing')
+    autopilotTo(state, { x: chest.cx, y: chest.cy }, 3200);
+}
+
+// Tour a few far reachable cells (never through the key/chest being framed)
+// so the screenshot map is honestly part-filled by walking.
+function tourForMap(state, stops) {
+  const m = state.maze;
+  const blocked = (!state.gate.open && !state.hasKey)
+    ? new Set([cellKey(state.gate.x, state.gate.y)]) : null;
+  const protectedTiles = new Set();
+  for (const pk of state.pickups)
+    if (!pk.taken && (pk.kind === 'key' || pk.kind === 'chest')) {
+      const t = cellTile(pk.cx, pk.cy); protectedTiles.add(cellKey(t.x, t.y));
+    }
+  const visited = [];
+  for (let stop = 0; stop < stops && state.mode === 'playing'; stop++) {
+    const dist = tileDistances(m, Math.floor(state.player.x), Math.floor(state.player.y), blocked);
+    const candidates = m.cells
+      .filter(c => !protectedTiles.has(cellKey(c.x * 2 + 1, c.y * 2 + 1)))
+      .map(c => ({ c, d: dist.get(cellKey(c.x * 2 + 1, c.y * 2 + 1)) ?? -1 }))
+      .filter(v => v.d >= 14)
+      .sort((a, b) => (b.d + Math.min(18, ...visited.map(v =>
+              Math.hypot(v.x - b.c.x, v.y - b.c.y) * 2), 18)) -
+                      (a.d + Math.min(18, ...visited.map(v =>
+              Math.hypot(v.x - a.c.x, v.y - a.c.y) * 2), 18)));
+    let went = false;
+    for (const { c } of candidates.slice(0, 10)) {
+      const t = cellTile(c.x, c.y);
+      const path = findTilePath(m, Math.floor(state.player.x), Math.floor(state.player.y),
+                                t.x, t.y, blocked);
+      if (!path.length || path.some(pt => protectedTiles.has(cellKey(pt.x, pt.y)))) continue;
+      visited.push(c);
+      autopilotTo(state, c, 3200);
+      went = true;
+      break;
+    }
+    if (!went) break;
+  }
+}
+
+function stockBells(state, want) {
+  for (let i = 0; i < 3 && state.bells < want && state.mode === 'playing'; i++) {
+    const pk = state.pickups.find(v => v.kind === 'bell' && !v.taken);
+    if (!pk) break;
+    autopilotTo(state, { x: pk.cx, y: pk.cy }, 3200);
+    if (!pk.taken) break;
+  }
+}
+
 export function stageShot(state, name) {
   startRun(state);
-  if (name !== 'early') collectNearestGem(state);
   if (name === 'early') {
-    // Depth 1, halfway to the key: the map is visibly part-filled.
-    autopilotTo(state, state.keyCell, 150);
-  } else if (name === 'cover') {
-    // Depth 3 (Ember Halls): play depths 1–2 for real, then hunt the key
-    // with a warden in frame.
-    autopilotDepth(state); autopilotDepth(state);
-    autopilotTo(state, state.keyCell, 1050); // partway: map still filling
-    bringWardenIntoFrame(state);
-  } else if (name === 'deep') {
-    // Depth 5 (Gloaming Heart): tour to fill most of the map, take the key,
-    // then ring the bell on a warden in view.
-    for (let d = 0; d < 4; d++) autopilotDepth(state);
-    const m = state.maze;
-    while (state.bells < 2) { // stock up on bells first (exit still locked)
-      const bell = state.pickups.find(pk => pk.kind === 'bell' && !pk.taken);
-      if (!bell) break;
-      autopilotTo(state, { x: bell.cx, y: bell.cy }, 3000);
-      if (!bell.taken) break;
+    // Depth 1: tour for a gem so the map is visibly filling, then frame the
+    // brass key and a treasure chest together before taking either.
+    collectNearestGem(state);
+    tourForMap(state, 2);
+    const chests = state.pickups.filter(pk => pk.kind === 'chest' && !pk.taken);
+    const chest = chests.sort((a, b) =>
+      Math.hypot(a.cx - state.keyCell.x, a.cy - state.keyCell.y) -
+      Math.hypot(b.cx - state.keyCell.x, b.cy - state.keyCell.y))[0];
+    const targets = chest ? [state.keyCell, { x: chest.cx, y: chest.cy }] : [state.keyCell];
+    if (!goToViewpoint(state, targets)) autopilotTo(state, state.keyCell, 150);
+    if (state.mode === 'playing' && state.bells > 1) {
+      ringBell(state); // maps the dark around the key + chest
+      for (let i = 0; i < 8; i++) update(state, DT);
     }
-    for (let i = 0; i < 4 && !state.hasKey && state.mode === 'playing'; i++) autopilotTo(state, state.keyCell, 4000);
-    autopilotTo(state, m.exit, 18); // partway to the exit, gate story live
-    bringWardenIntoFrame(state);
+  } else if (name === 'cover') {
+    // Depth 3 (Ember Halls): play depths 1–2 for real, take the key, then
+    // step into a moonwell and land across the maze with the hound hunting.
+    autopilotDepth(state); autopilotDepth(state);
+    for (let i = 0; i < 4 && !state.hasKey && state.mode === 'playing'; i++)
+      autopilotTo(state, state.keyCell, 3200);
+    const usedBefore = state.portalsUsed;
+    if (state.portals.length === 2)
+      autopilotTo(state, { x: state.portals[0].cx, y: state.portals[0].cy }, 3200,
+                  { preserveBells: true });
+    if (state.portalsUsed !== usedBefore) {
+      // landed at the twin well: step clear so the ring reads in frame
+      const twin = state.portals
+        .map(w => ({ x: w.cx, y: w.cy }))
+        .sort((a, b) => Math.hypot(a.x * 2 + 1.5 - state.player.x, a.y * 2 + 1.5 - state.player.y) -
+                        Math.hypot(b.x * 2 + 1.5 - state.player.x, b.y * 2 + 1.5 - state.player.y))[0];
+      const chests = state.pickups.filter(pk => pk.kind === 'chest' && !pk.taken)
+        .map(pk => ({ x: pk.cx, y: pk.cy }));
+      goToViewpoint(state, [twin], chests);
+    } else if (state.portals.length === 2) {
+      const chests = state.pickups.filter(pk => pk.kind === 'chest' && !pk.taken)
+        .map(pk => ({ x: pk.cx, y: pk.cy }));
+      goToViewpoint(state, [{ x: state.portals[0].cx, y: state.portals[0].cy }], chests,
+                    { preserveBells: true });
+    }
+    bringThreatIntoFrame(state);
+  } else if (name === 'deep') {
+    // Depth 5 (Gloaming Heart): take the key, stock bells, frame the open
+    // exit, then ring the bell on the hound in view.
+    playToDepth3Detour(state);
+    autopilotDepth(state); autopilotDepth(state); // depths 3–4 done
+    for (let i = 0; i < 4 && !state.hasKey && state.mode === 'playing'; i++)
+      autopilotTo(state, state.keyCell, 4000);
+    stockBells(state, 2);
+    const bonus = [
+      ...state.portals.map(w => ({ x: w.cx, y: w.cy })),
+      ...state.pickups.filter(pk => pk.kind === 'chest' && !pk.taken)
+        .map(pk => ({ x: pk.cx, y: pk.cy })),
+    ];
+    if (!goToViewpoint(state, [state.maze.exit], bonus))
+      autopilotTo(state, state.maze.exit, 18);
+    bringThreatIntoFrame(state);
     if (state.bells > 0) ringBell(state);
     for (let i = 0; i < 10; i++) update(state, DT); // let the bell rings bloom
   } else if (name === 'victory') {
-    for (let d = 0; d < 5 && state.mode !== 'victory'; d++) autopilotDepth(state);
+    // A real winning run: moonwell + chest detour on depth 3, then play
+    // the remaining depths out to the escape.
+    playToDepth3Detour(state);
+    for (let d = 0; d < 6 && state.mode !== 'victory' && state.mode !== 'gameover'; d++)
+      autopilotDepth(state);
   }
   state.events.length = 0;
   return state;
 }
 
-// Place the nearest warden on a corridor a few cells away, hunting, so the
-// screenshot shows the threat the bell exists for. (Staging only — the
-// warden then behaves by the normal rules.)
-function bringWardenIntoFrame(state) {
-  if (!state.wardens.length) return;
+// Place the hound (or nearest warden) on a corridor a few cells away,
+// hunting, so the screenshot shows the threat the bell exists for.
+// (Staging only — it then behaves by the normal rules.)
+function bringThreatIntoFrame(state) {
+  if (!state.wardens.length || state.mode !== 'playing') return;
   const p = state.player;
-  const w = state.wardens[0];
-  const sol = state.maze.solution;
+  const w = state.wardens.find(v => v.kind === 'hound') ?? state.wardens[0];
+  const cam = cameraAt(state, p.x, p.y);
   const pc = { x: Math.floor((p.x - 0.5) / 2), y: Math.floor((p.y - 0.5) / 2) };
-  let best = null, bestD = 1e9;
-  for (const c of sol) {
-    const d = Math.hypot(c.x - pc.x, c.y - pc.y) + Math.abs(c.y - pc.y) * 0.9;
-    if (d > 2.2 && d < 5.2 && d < bestD) { best = c; bestD = d; }
+  const occupied = new Set([
+    cellKey(state.maze.exit.x, state.maze.exit.y),
+    ...state.portals.map(v => cellKey(v.cx, v.cy)),
+    ...state.pickups.filter(pk => !pk.taken).map(pk => cellKey(pk.cx, pk.cy)),
+  ]);
+  let best = null, bestScore = -1e9;
+  for (const c of state.maze.cells) {
+    if (occupied.has(cellKey(c.x, c.y))) continue;
+    const d = Math.hypot(c.x - pc.x, c.y - pc.y);
+    if (d < 2.5 || d > 4.4) continue;
+    if (!cellInFrame(state, c, cam)) continue;
+    const t = cellTile(c.x, c.y);
+    const frameMargin = Math.min(t.x + 0.5 - cam.x, cam.x + VIEW_TILES_X - t.x - 0.5,
+                                 t.y + 0.5 - cam.y, cam.y + VIEW_TILES_Y - t.y - 0.5);
+    if (frameMargin < 1.7) continue; // keep the whole sprite + label in frame
+    const score = -Math.abs(d - 3.4) * 4 +
+                  (state.explored.has(cellKey(c.x, c.y)) ? 3 : 0) +
+                  Math.abs(c.y - pc.y) * 0.4 + Math.min(frameMargin, 2.6) * 3;
+    if (score > bestScore) { bestScore = score; best = c; }
   }
-  const cell = best ?? sol[Math.floor(sol.length / 2)];
-  const t = cellTile(cell.x, cell.y);
+  if (!best) return;
+  const t = cellTile(best.x, best.y);
   w.x = t.x + 0.5; w.y = t.y + 0.5; w.path = []; w.stun = 0; w.hunting = true; w.repath = 0;
-  for (let i = 0; i < 14; i++) update(state, DT); // let it step toward you
+  for (let i = 0; i < 8; i++) update(state, DT); // let it step toward you
   state.events.length = 0;
 }
